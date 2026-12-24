@@ -1,0 +1,13 @@
+# Dependencies and build output
+node_modules/
+dist/
+
+# Packaged duplicate standalone copy & archive
+TideRush/
+TideRush.zip
+
+# Tooling / OS clutter
+.freebuff/
+*.log
+.DS_Store
+Thumbs.db
