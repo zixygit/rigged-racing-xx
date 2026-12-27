@@ -8,6 +8,8 @@ TideRush.zip
 
 # Tooling / OS clutter
 .freebuff/
+tools/
+godot/.godot/
 *.log
 .DS_Store
 Thumbs.db

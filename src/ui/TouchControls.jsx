@@ -3,7 +3,7 @@ import React, { useCallback } from 'react'
 /**
  * On-screen buttons for touch devices. They feed the same input path as the keyboard.
  */
-export default function TouchControls({ settings, onInput, onItem, hasItem }) {
+export default function TouchControls({ settings, onInput, onItem, onReset, hasItem, resetReady = true }) {
   const press = useCallback(
     (patch) => (e) => {
       e.preventDefault()
@@ -46,6 +46,20 @@ export default function TouchControls({ settings, onInput, onItem, hasItem }) {
         </button>
       </div>
       <div className="touchGroup touchPedals">
+        {settings.touchReset !== false && (
+          <button
+            className={`touchBtn small reset ${resetReady ? '' : 'cooling'}`}
+            disabled={!resetReady}
+            onPointerDown={(e) => {
+              e.preventDefault()
+              if (resetReady) onReset?.()
+            }}
+            onContextMenu={(e) => e.preventDefault()}
+            aria-label="Reset car to track"
+          >
+            RESET
+          </button>
+        )}
         {settings.touchDrift && (
           <button className="touchBtn small" {...setup(press({ drift: true }), release({ drift: false }))} aria-label="Drift">
             DRIFT
@@ -58,6 +72,7 @@ export default function TouchControls({ settings, onInput, onItem, hasItem }) {
               e.preventDefault()
               onItem()
             }}
+            onContextMenu={(e) => e.preventDefault()}
             aria-label="Use item"
           >
             ITEM

@@ -1,7 +1,9 @@
 import React from 'react'
-import { TRACKS, THEMES } from '../game/data.js'
+import { TRACKS, THEMES, getBuggy } from '../game/data.js'
+import { getConditionProfile } from '../game/conditions.js'
+import { queryRecords } from '../game/records.js'
 import { Panel, hex } from './common.jsx'
-import { formatTime } from '../game/utils.js'
+import { formatTime } from '../game/math.js'
 
 function MiniMapOutline({ points }) {
   if (!points || !points.length) return null
@@ -41,7 +43,14 @@ export default function TrackSelect({ profile, bests, onSelect, onBack }) {
         {TRACKS.map((t) => {
           const theme = THEMES[t.theme]
           const selected = t.id === profile.track
-          const list = bests[t.id] || []
+          const cond = getConditionProfile(t.theme, profile.weather || 'clear')
+          const list = queryRecords(bests, {
+            trackId: t.id,
+            laps: profile.laps,
+            difficulty: profile.difficulty,
+            carClass: getBuggy(profile.buggy).tier,
+            weather: profile.weather || 'clear',
+          })
           return (
             <button
               key={t.id}
@@ -66,6 +75,8 @@ export default function TrackSelect({ profile, bests, onSelect, onBack }) {
               <p className="cardDesc">{t.desc}</p>
               <div className="trackFoot">
                 <span className="pill">Difficulty {'★'.repeat(t.difficulty)}</span>
+                {t.identityTag && <span className="pill idPill">{t.identityTag}</span>}
+                <span className="pill condPill">{cond.themeTag} · {cond.themeLabel}</span>
                 <span className="pill timePill">
                   Best {list[0] ? formatTime(list[0].time) : '—'}
                 </span>

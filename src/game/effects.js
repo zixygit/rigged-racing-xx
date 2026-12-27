@@ -117,3 +117,116 @@ export class Particles {
     this.points.parent?.remove(this.points)
   }
 }
+
+/**
+ * Pooled world-space tire skidmark / off-road track ribbon system.
+ * Uses a single BufferGeometry ring buffer for zero per-frame allocations.
+ */
+export class SkidMarks {
+  constructor(scene, max = 420) {
+    this.max = max
+    this.ptr = 0
+    this.count = 0
+    this.positions = new Float32Array(max * 6 * 3)
+    this.colors = new Float32Array(max * 6 * 3)
+    this.alphas = new Float32Array(max * 6)
+    this.ages = new Float32Array(max)
+
+    const geo = new THREE.BufferGeometry()
+    geo.setAttribute('position', new THREE.BufferAttribute(this.positions, 3))
+    geo.setAttribute('color', new THREE.BufferAttribute(this.colors, 3))
+    geo.setAttribute('alpha', new THREE.BufferAttribute(this.alphas, 1))
+    geo.setDrawRange(0, 0)
+    this.geometry = geo
+
+    const mat = new THREE.ShaderMaterial({
+      transparent: true,
+      depthWrite: false,
+      polygonOffset: true,
+      polygonOffsetFactor: -2,
+      polygonOffsetUnits: -2,
+      side: THREE.DoubleSide,
+      vertexShader: `
+        attribute vec3 color;
+        attribute float alpha;
+        varying vec3 vColor;
+        varying float vAlpha;
+        void main() {
+          vColor = color;
+          vAlpha = alpha;
+          gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.0);
+        }
+      `,
+      fragmentShader: `
+        varying vec3 vColor;
+        varying float vAlpha;
+        void main() {
+          if (vAlpha <= 0.01) discard;
+          gl_FragColor = vec4(vColor, vAlpha);
+        }
+      `,
+    })
+    this.mesh = new THREE.Mesh(geo, mat)
+    this.mesh.frustumCulled = false
+    this.mesh.renderOrder = 2
+    scene.add(this.mesh)
+  }
+
+  addSegment(ax, ay, az, bx, by, bz, rightX, rightZ, halfWidth = 0.24, hexColor = 0x16161a, baseAlpha = 0.55) {
+    const i = this.ptr
+    this.ptr = (this.ptr + 1) % this.max
+    if (this.count < this.max) this.count++
+
+    const c = new THREE.Color(hexColor)
+    const ox = rightX * halfWidth
+    const oz = rightZ * halfWidth
+    const y0 = ay + 0.055
+    const y1 = by + 0.055
+
+    const vBase = i * 6
+    const pBase = vBase * 3
+
+    // Triangle 1: A-L, A-R, B-R
+    this.positions[pBase + 0] = ax - ox; this.positions[pBase + 1] = y0; this.positions[pBase + 2] = az - oz
+    this.positions[pBase + 3] = ax + ox; this.positions[pBase + 4] = y0; this.positions[pBase + 5] = az + oz
+    this.positions[pBase + 6] = bx + ox; this.positions[pBase + 7] = y1; this.positions[pBase + 8] = bz + oz
+    // Triangle 2: A-L, B-R, B-L
+    this.positions[pBase + 9] = ax - ox; this.positions[pBase + 10] = y0; this.positions[pBase + 11] = az - oz
+    this.positions[pBase + 12] = bx + ox; this.positions[pBase + 13] = y1; this.positions[pBase + 14] = bz + oz
+    this.positions[pBase + 15] = bx - ox; this.positions[pBase + 16] = y1; this.positions[pBase + 17] = bz - oz
+
+    for (let k = 0; k < 6; k++) {
+      const cb = (vBase + k) * 3
+      this.colors[cb] = c.r
+      this.colors[cb + 1] = c.g
+      this.colors[cb + 2] = c.b
+      this.alphas[vBase + k] = baseAlpha
+    }
+    this.ages[i] = 1.0
+    this.geometry.setDrawRange(0, this.count * 6)
+    this.geometry.attributes.position.needsUpdate = true
+    this.geometry.attributes.color.needsUpdate = true
+    this.geometry.attributes.alpha.needsUpdate = true
+  }
+
+  update(dt) {
+    if (this.count === 0) return
+    let dirty = false
+    const fadeRate = dt * 0.085
+    for (let i = 0; i < this.count; i++) {
+      if (this.ages[i] <= 0) continue
+      this.ages[i] = Math.max(0, this.ages[i] - fadeRate)
+      const a = this.ages[i] * 0.55
+      const vBase = i * 6
+      for (let k = 0; k < 6; k++) this.alphas[vBase + k] = a
+      dirty = true
+    }
+    if (dirty) this.geometry.attributes.alpha.needsUpdate = true
+  }
+
+  dispose() {
+    this.geometry.dispose()
+    this.mesh.material.dispose()
+    this.mesh.parent?.remove(this.mesh)
+  }
+}

@@ -7,10 +7,11 @@ import * as THREE from 'three'
  * so the glow sits over the 3D island without hiding it.
  * If Vanta fails to start, the CSS aurora fallback stays visible.
  */
-export default function VantaBackdrop() {
+export default function VantaBackdrop({ reducedMotion = false }) {
   const ref = useRef(null)
 
   useEffect(() => {
+    if (reducedMotion) return
     let effect = null
     let cancelled = false
     const el = ref.current
@@ -51,7 +52,7 @@ export default function VantaBackdrop() {
         // ignore teardown errors
       }
     }
-  }, [])
+  }, [reducedMotion])
 
   return <div className="fxLayer" ref={ref} aria-hidden="true" />
 }

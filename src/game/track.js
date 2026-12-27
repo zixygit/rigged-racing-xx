@@ -3,6 +3,9 @@ import { THEMES, getTrack } from './data.js'
 import { Water } from 'three/examples/jsm/objects/Water.js'
 import { clamp, mulberry32, makeRoadTexture, makeGroundTexture, makeBannerTexture, makeChevronTexture } from './utils.js'
 import { groundTextures, waterNormals } from './textures.js'
+import { loadPBRSet } from './assets.js'
+import { CURB_WIDTH } from './surface.js'
+import { resolveTrackFeatures, evaluateHazardState } from './trackFeatures.js'
 import { Nature } from './nature.js'
 
 const UP = new THREE.Vector3(0, 1, 0)
@@ -51,6 +54,8 @@ export class Track {
       this.curvature[i] = clamp((ang / Math.max(0.001, dist)) * 26, 0, 1)
     }
 
+    this.features = resolveTrackFeatures(this.def, this.N, this.halfWidth)
+    this.surfaceZones = this.features.surfaceZones
     this.itemBoxes = []
     this.boostPads = []
     this.hazards = []
@@ -97,7 +102,7 @@ export class Track {
   /** Ground/road surface height at track index & lateral offset. */
   groundYAt(idx, lateral) {
     const i = ((idx % this.N) + this.N) % this.N
-    if (Math.abs(lateral) <= this.halfWidth + 0.65) {
+    if (Math.abs(lateral) <= this.halfWidth + CURB_WIDTH) {
       return this.centers[i].y
     }
     return -0.35
@@ -131,7 +136,10 @@ export class Track {
   build() {
     this.buildTerrain()
     this.buildRoad()
+    this.buildRacingLine()
+    this.buildSurfaceZones()
     this.buildGate()
+    this.buildSignage()
     this.buildProps()
     this.buildItems()
     this.buildBoosts()
@@ -159,6 +167,27 @@ export class Track {
     this.ground.position.y = -0.35
     this.ground.receiveShadow = true
     visual.add(this.ground)
+
+    // Upgrade ground to genuine CC0 Poly Haven photoscanned PBR set
+    const pbrMap = { beach: 'beach', desert: 'desert', jungle: 'jungle', alpine: 'alpine', volcano: 'rock' }
+    const pbrName = pbrMap[this.def.theme] || 'beach'
+    const groundMat = this.ground.material
+    loadPBRSet(pbrName, [120, 120]).then((set) => {
+      if (!set || this.disposed) return
+      if (set.map) groundMat.map = set.map
+      if (set.normalMap) {
+        groundMat.normalMap = set.normalMap
+        groundMat.normalScale.set(1.15, 1.15)
+      }
+      if (set.roughnessMap) {
+        groundMat.roughnessMap = set.roughnessMap
+        groundMat.roughness = 0.95
+      }
+      if (this.def.theme === 'volcano') groundMat.color.setHex(0x6e5450)
+      else if (this.def.theme === 'jungle') groundMat.color.setHex(0xb8d49c)
+      else groundMat.color.setHex(0xffffff)
+      groundMat.needsUpdate = true
+    })
 
     this.waters = []
     const hasOcean = theme.prop === 'palm' || theme.prop === 'dead'
@@ -208,11 +237,12 @@ export class Track {
    * a cheap animated surface on Low and Medium.
    */
   makeWater(size, x, y, color, glow, theme) {
-    if (this.quality?.reflections) {
+    const waterSize = this.quality?.waterTargetSize || (this.quality?.reflections ? 256 : 0)
+    if (waterSize > 0 && this.waters.every((existing) => !existing.reflect)) {
       try {
         const w = new Water(new THREE.PlaneGeometry(size, size), {
-          textureWidth: 512,
-          textureHeight: 512,
+          textureWidth: waterSize,
+          textureHeight: waterSize,
           waterNormals: waterNormals(),
           sunDirection: new THREE.Vector3(0.4, 0.8, 0.3).normalize(),
           sunColor: 0xffffff,
@@ -278,12 +308,47 @@ export class Track {
     geo.setAttribute('uv', new THREE.Float32BufferAttribute(uv, 2))
     geo.setIndex(idx)
     geo.computeVertexNormals()
-    const road = new THREE.Mesh(
-      geo,
-      new THREE.MeshStandardMaterial({ map: roadTex, roughness: 0.95, metalness: 0.02 })
-    )
+    const roadMat = new THREE.MeshStandardMaterial({ map: roadTex, roughness: 0.92, metalness: 0.04 })
+    const road = new THREE.Mesh(geo, roadMat)
     road.receiveShadow = true
     this.group.add(road)
+
+    // Upgrade road with genuine CC0 Poly Haven photoscanned asphalt_02 PBR maps
+    const repY = this.length / 13
+    loadPBRSet('asphalt', [1, repY]).then((set) => {
+      if (!set || this.disposed) return
+      if (set.map?.image) {
+        const c = document.createElement('canvas')
+        c.width = 256
+        c.height = 512
+        const g = c.getContext('2d')
+        g.drawImage(set.map.image, 0, 0, 256, 512)
+        // Subtle darkening so painted lane markings pop under bright daylight
+        g.fillStyle = 'rgba(20, 22, 26, 0.24)'
+        g.fillRect(0, 0, 256, 512)
+        g.fillStyle = this.theme.roadLine
+        g.fillRect(8, 0, 9, 512)
+        g.fillRect(239, 0, 9, 512)
+        for (let y = 0; y < 512; y += 74) {
+          g.fillRect(121, y + 16, 14, 38)
+        }
+        const tex = new THREE.CanvasTexture(c)
+        tex.wrapS = tex.wrapT = THREE.RepeatWrapping
+        tex.repeat.set(1, repY)
+        tex.anisotropy = 8
+        tex.colorSpace = THREE.SRGBColorSpace
+        roadMat.map = tex
+      }
+      if (set.normalMap) {
+        roadMat.normalMap = set.normalMap
+        roadMat.normalScale = new THREE.Vector2(1.1, 1.1)
+      }
+      if (set.roughnessMap) {
+        roadMat.roughnessMap = set.roughnessMap
+        roadMat.roughness = 0.92
+      }
+      roadMat.needsUpdate = true
+    })
 
     // Embankment skirts under the road edges.
     const skirtPos = []
@@ -324,7 +389,7 @@ export class Track {
     const curbIdx = []
     const cRed = new THREE.Color(0xd9382e)
     const cWhite = new THREE.Color(0xf6f3ea)
-    const curbW = 0.65
+    const curbW = CURB_WIDTH
     for (const sign of [1, -1]) {
       const base = curbPos.length / 3
       for (let i = 0; i < N; i++) {
@@ -724,59 +789,309 @@ export class Track {
     }
   }
 
-  buildBoosts() {
-    const chev = makeChevronTexture()
-    const count = this.def.boosts || 3
-    for (let k = 0; k < count; k++) {
-      const idx = Math.floor(this.N * (0.22 + (k * 0.42) / count)) % this.N
-      const lat = k % 2 === 0 ? -3 : 3
-      const mat = new THREE.MeshBasicMaterial({
-        map: chev,
+  buildRacingLine() {
+    const N = this.N
+    const pos = []
+    const col = []
+    const idx = []
+    const halfW = 0.65
+    const cGreen = new THREE.Color(0x30e37a)
+    const cAmber = new THREE.Color(0xffc43d)
+    const cRed = new THREE.Color(0xff384c)
+    const cTmp = new THREE.Color()
+
+    for (let i = 0; i <= N; i++) {
+      const j = i % N
+      const c = this.centers[j]
+      const r = this.rights[j]
+      const curv = this.curvatureAt((j + 6) % N)
+      if (curv > 0.52) cTmp.copy(cRed)
+      else if (curv > 0.3) cTmp.copy(cAmber)
+      else cTmp.copy(cGreen)
+      pos.push(c.x + r.x * halfW, c.y + 0.11, c.z + r.z * halfW)
+      pos.push(c.x - r.x * halfW, c.y + 0.11, c.z - r.z * halfW)
+      col.push(cTmp.r, cTmp.g, cTmp.b, cTmp.r, cTmp.g, cTmp.b)
+    }
+    for (let i = 0; i < N; i++) {
+      const a = i * 2
+      idx.push(a, a + 1, a + 2, a + 1, a + 3, a + 2)
+    }
+    const geo = new THREE.BufferGeometry()
+    geo.setAttribute('position', new THREE.Float32BufferAttribute(pos, 3))
+    geo.setAttribute('color', new THREE.Float32BufferAttribute(col, 3))
+    geo.setIndex(idx)
+    const mat = new THREE.MeshBasicMaterial({
+      vertexColors: true,
+      transparent: true,
+      opacity: 0.72,
+      depthWrite: false,
+      polygonOffset: true,
+      polygonOffsetFactor: -3,
+    })
+    this.racingLineMesh = new THREE.Mesh(geo, mat)
+    this.racingLineMesh.visible = false
+    this.group.add(this.racingLineMesh)
+  }
+
+  setRacingLineVisible(visible) {
+    if (this.racingLineMesh) this.racingLineMesh.visible = !!visible
+  }
+
+  makeZoneTexture(pattern, hexColor) {
+    const c = document.createElement('canvas')
+    c.width = 128
+    c.height = 128
+    const g = c.getContext('2d')
+    const base = '#' + hexColor.toString(16).padStart(6, '0')
+    g.fillStyle = base
+    g.globalAlpha = 0.52
+    g.fillRect(0, 0, 128, 128)
+    g.globalAlpha = 0.9
+    if (pattern === 'wave') {
+      g.strokeStyle = '#e6fbff'
+      g.lineWidth = 4
+      for (let y = 16; y < 128; y += 26) {
+        g.beginPath()
+        for (let x = 0; x <= 128; x += 8) g.lineTo(x, y + Math.sin((x / 128) * Math.PI * 4) * 5)
+        g.stroke()
+      }
+    } else if (pattern === 'speck') {
+      for (let i = 0; i < 65; i++) {
+        g.fillStyle = i % 2 === 0 ? '#7a4510' : '#d68a28'
+        g.beginPath()
+        g.ellipse((i * 37) % 128, (i * 53) % 128, 6, 3, (i % 6) * 0.5, 0, Math.PI * 2)
+        g.fill()
+      }
+    } else if (pattern === 'ripple') {
+      g.strokeStyle = '#a67432'
+      g.lineWidth = 4
+      for (let y = 12; y < 128; y += 20) {
+        g.beginPath()
+        g.moveTo(0, y)
+        g.quadraticCurveTo(64, y + 7, 128, y)
+        g.stroke()
+      }
+    } else {
+      g.strokeStyle = '#ffffff'
+      g.lineWidth = 3
+      for (let i = -32; i < 160; i += 28) {
+        g.beginPath()
+        g.moveTo(i, 0)
+        g.lineTo(i + 48, 128)
+        g.stroke()
+      }
+    }
+    const tex = new THREE.CanvasTexture(c)
+    tex.wrapS = tex.wrapT = THREE.RepeatWrapping
+    tex.colorSpace = THREE.SRGBColorSpace
+    return tex
+  }
+
+  buildSurfaceZones() {
+    const texCache = new Map()
+    for (const z of this.surfaceZones) {
+      const key = `${z.pattern}:${z.color}`
+      let tex = texCache.get(key)
+      if (!tex) {
+        tex = this.makeZoneTexture(z.pattern, z.color)
+        texCache.set(key, tex)
+      }
+      const pos = []
+      const uv = []
+      const idx = []
+      const steps = z.span
+      for (let k = 0; k <= steps; k++) {
+        const ti = (z.startIdx + k) % this.N
+        const c = this.centers[ti]
+        const r = this.rights[ti]
+        const l0 = z.latCenter - z.halfSpanLat
+        const l1 = z.latCenter + z.halfSpanLat
+        pos.push(c.x + r.x * l0, c.y + 0.085, c.z + r.z * l0)
+        pos.push(c.x + r.x * l1, c.y + 0.085, c.z + r.z * l1)
+        const v = (k / steps) * 3
+        uv.push(0, v, 1, v)
+      }
+      for (let k = 0; k < steps; k++) {
+        const a = k * 2
+        idx.push(a, a + 1, a + 2, a + 1, a + 3, a + 2)
+      }
+      const geo = new THREE.BufferGeometry()
+      geo.setAttribute('position', new THREE.Float32BufferAttribute(pos, 3))
+      geo.setAttribute('uv', new THREE.Float32BufferAttribute(uv, 2))
+      geo.setIndex(idx)
+      geo.computeVertexNormals()
+      const mat = new THREE.MeshStandardMaterial({
+        map: tex,
         transparent: true,
-        opacity: 0.95,
+        opacity: z.type === 'ice_patch' ? 0.85 : 0.82,
+        roughness: z.type === 'ice_patch' ? 0.14 : z.type === 'tide_wash' ? 0.22 : 0.92,
+        metalness: z.type === 'ice_patch' ? 0.3 : 0.05,
         depthWrite: false,
         polygonOffset: true,
-        polygonOffsetFactor: -3,
+        polygonOffsetFactor: -2,
       })
-      const mesh = new THREE.Mesh(new THREE.PlaneGeometry(5, 7), mat)
-      const p = this.samplePos(idx, lat)
+      const mesh = new THREE.Mesh(geo, mat)
+      mesh.receiveShadow = true
+      this.group.add(mesh)
+    }
+  }
+
+  makeSignTexture(text, bgHex = '#ffbe3b', fgHex = '#1a1204') {
+    const c = document.createElement('canvas')
+    c.width = 128
+    c.height = 64
+    const g = c.getContext('2d')
+    g.fillStyle = bgHex
+    g.fillRect(0, 0, 128, 64)
+    g.strokeStyle = fgHex
+    g.lineWidth = 6
+    g.strokeRect(3, 3, 122, 58)
+    g.fillStyle = fgHex
+    g.font = 'bold 26px Arial Black, Arial'
+    g.textAlign = 'center'
+    g.textBaseline = 'middle'
+    g.fillText(text, 64, 34)
+    const tex = new THREE.CanvasTexture(c)
+    tex.colorSpace = THREE.SRGBColorSpace
+    return tex
+  }
+
+  buildSignage() {
+    const postGeo = new THREE.CylinderGeometry(0.09, 0.11, 2.5, 6)
+    const postMat = new THREE.MeshStandardMaterial({ color: 0x3a404a, roughness: 0.7 })
+    const boardGeo = new THREE.BoxGeometry(2.6, 1.3, 0.16)
+    const texCache = new Map()
+    const getBoardMat = (label, bg, fg = '#181410') => {
+      const k = `${label}:${bg}:${fg}`
+      if (!texCache.has(k)) {
+        texCache.set(k, new THREE.MeshStandardMaterial({ map: this.makeSignTexture(label, bg, fg), roughness: 0.5 }))
+      }
+      return texCache.get(k)
+    }
+
+    const addPost = (idx, side, label, bg, fg) => {
+      const p = this.samplePos(idx, side * (this.halfWidth + 1.6))
+      const g = new THREE.Group()
+      const post = new THREE.Mesh(postGeo, postMat)
+      post.position.y = 1.25
+      const board = new THREE.Mesh(boardGeo, getBoardMat(label, bg, fg))
+      board.position.y = 2.65
+      g.add(post, board)
+      g.position.copy(p)
+      g.rotation.y = this.headingAt(idx)
+      this.group.add(g)
+    }
+
+    // Feature warning signs (ahead of zones and hazards)
+    for (const s of this.features.signage) {
+      const bg = '#' + s.color.toString(16).padStart(6, '0')
+      addPost(s.idx, s.side, s.label, bg, s.color === 0xff5a2a ? '#fff6df' : '#181410')
+    }
+
+    // High-contrast braking boards on sharp corner approaches
+    const brakeStep = this.def.features?.strongBraking ? 14 : 26
+    const thresh = this.def.features?.strongBraking ? 0.48 : 0.6
+    let lastIdx = -99
+    for (let i = 0; i < this.N; i += brakeStep) {
+      const c = this.curvatureAt((i + 12) % this.N)
+      if (c >= thresh && i - lastIdx >= brakeStep) {
+        addPost(i, 1, 'BRAKE <<<', '#e02f35', '#ffffff')
+        addPost(i, -1, '>>> BRAKE', '#e02f35', '#ffffff')
+        lastIdx = i
+      }
+    }
+  }
+
+  buildBoosts() {
+    const chev = makeChevronTexture()
+    const mat = new THREE.MeshBasicMaterial({
+      map: chev,
+      transparent: true,
+      opacity: 0.95,
+      depthWrite: false,
+      polygonOffset: true,
+      polygonOffsetFactor: -3,
+    })
+    const geo = new THREE.PlaneGeometry(5, 7)
+    for (const pad of this.features.boostPads) {
+      const mesh = new THREE.Mesh(geo, mat)
+      const p = this.samplePos(pad.idx, pad.lat)
       mesh.position.set(p.x, p.y + 0.12, p.z)
       mesh.rotation.x = -Math.PI / 2
-      mesh.rotation.z = -this.headingAt(idx)
+      mesh.rotation.z = -this.headingAt(pad.idx)
       this.group.add(mesh)
-      this.boostPads.push({ mesh, idx, lat, radius: 3.6 })
+      pad.mesh = mesh
+      this.boostPads.push(pad)
     }
   }
 
   buildHazards() {
-    const count = this.def.hazards || 2
-    const mat = new THREE.MeshStandardMaterial({ color: 0x8a5a2b, roughness: 0.9 })
+    const rockMat = new THREE.MeshStandardMaterial({ color: 0x8a5a2b, roughness: 0.9 })
     const leafMat = new THREE.MeshStandardMaterial({ color: 0x3f8a3a, roughness: 0.9 })
-    for (let k = 0; k < count; k++) {
-      const idx = Math.floor(this.N * (0.27 + (k * 0.5) / count)) % this.N
+    const barkMat = new THREE.MeshStandardMaterial({ color: 0x6b4423, roughness: 0.95 })
+    const bandMat = new THREE.MeshStandardMaterial({ color: 0xffd166, roughness: 0.6 })
+    const ventMat = new THREE.MeshStandardMaterial({ color: 0x3b2c2a, roughness: 0.95 })
+    const rockGeo = new THREE.SphereGeometry(0.85, 12, 10)
+    const leafGeo = new THREE.ConeGeometry(0.35, 1.4, 4)
+    const logGeo = new THREE.CylinderGeometry(0.75, 0.75, 3.6, 10)
+    const bandGeo = new THREE.TorusGeometry(0.78, 0.08, 6, 14)
+
+    for (const h of this.features.hazards) {
       const g = new THREE.Group()
-      const nut = new THREE.Mesh(new THREE.SphereGeometry(0.85, 12, 10), mat)
-      nut.castShadow = true
-      g.add(nut)
-      for (let i = 0; i < 3; i++) {
-        const leaf = new THREE.Mesh(new THREE.ConeGeometry(0.35, 1.4, 4), leafMat)
-        leaf.position.set(Math.cos(i * 2.1) * 0.7, 0.5, Math.sin(i * 2.1) * 0.7)
-        leaf.rotation.z = 0.7
-        leaf.rotation.y = i * 2.1
-        g.add(leaf)
+      let warnRing = null
+
+      if (h.kind === 'ash_vent') {
+        const ringMat = new THREE.MeshBasicMaterial({
+          color: 0xff9f1c,
+          transparent: true,
+          opacity: 0.55,
+          side: THREE.DoubleSide,
+          depthWrite: false,
+        })
+        warnRing = new THREE.Mesh(new THREE.RingGeometry(h.radius * 0.68, h.radius * 1.02, 24), ringMat)
+        warnRing.rotation.x = -Math.PI / 2
+        warnRing.position.y = 0.14
+        const vent = new THREE.Mesh(new THREE.CylinderGeometry(h.radius * 0.45, h.radius * 0.65, 0.32, 12), ventMat)
+        vent.position.y = 0.16
+        const plume = new THREE.Mesh(
+          new THREE.ConeGeometry(h.radius * 0.55, 4.2, 10),
+          new THREE.MeshBasicMaterial({ color: 0xff5a1f, transparent: true, opacity: 0.85, blending: THREE.AdditiveBlending, depthWrite: false })
+        )
+        plume.position.y = 2.1
+        plume.visible = false
+        g.add(warnRing, vent, plume)
+        h.plume = plume
+      } else if (h.kind === 'rolling_log') {
+        const log = new THREE.Mesh(logGeo, barkMat)
+        log.rotation.z = Math.PI / 2
+        log.castShadow = true
+        for (const sx of [-1.2, 1.2]) {
+          const band = new THREE.Mesh(bandGeo, bandMat)
+          band.rotation.y = Math.PI / 2
+          band.position.x = sx
+          g.add(band)
+        }
+        g.add(log)
+      } else {
+        const nut = new THREE.Mesh(rockGeo, rockMat)
+        nut.castShadow = true
+        g.add(nut)
+        for (let i = 0; i < 3; i++) {
+          const leaf = new THREE.Mesh(leafGeo, leafMat)
+          leaf.position.set(Math.cos(i * 2.1) * 0.7, 0.5, Math.sin(i * 2.1) * 0.7)
+          leaf.rotation.z = 0.7
+          leaf.rotation.y = i * 2.1
+          g.add(leaf)
+        }
       }
-      const p = this.samplePos(idx, 0)
-      g.position.set(p.x, p.y + 1, p.z)
+
+      const p = this.samplePos(h.idx, h.baseLat)
+      g.position.set(p.x, h.kind === 'ash_vent' ? p.y : p.y + 0.9, p.z)
+      if (h.kind === 'rolling_log') g.rotation.y = this.headingAt(h.idx)
       this.group.add(g)
-      this.hazards.push({
-        mesh: g,
-        idx,
-        lat: 0,
-        amp: 5.5,
-        speed: 0.5 + k * 0.14,
-        phase: k * 1.7,
-        radius: 1.3,
-      })
+      h.mesh = g
+      h.warnRing = warnRing
+      this.hazards.push(h)
     }
   }
 
@@ -983,8 +1298,9 @@ export class Track {
     }
   }
 
-  update(dt, time, sunDir) {
+  update(dt, time, sunDir, simTime = null) {
     this.time += dt
+    const hTime = simTime != null ? simTime : this.time
     if (this.waters) {
       for (const w of this.waters) {
         const m = w.mesh.material
@@ -1014,12 +1330,27 @@ export class Track {
       pad.mesh.material.opacity = 0.65 + Math.sin(time * 4 + pad.idx) * 0.25
     }
     for (const h of this.hazards) {
-      const lat = Math.sin(time * h.speed + h.phase) * h.amp
-      h.lat = lat
-      const p = this.samplePos(h.idx, lat)
-      h.mesh.position.set(p.x, p.y + 1 + Math.abs(Math.sin(time * 3 + h.phase)) * 0.5, p.z)
-      h.mesh.rotation.y += dt * 1.2
-      h.mesh.rotation.z += dt * 0.8
+      const st = evaluateHazardState(h, hTime)
+      h.lat = st.lat
+      const p = this.samplePos(h.idx, st.lat)
+      if (h.kind === 'ash_vent') {
+        h.mesh.position.set(p.x, p.y, p.z)
+        if (h.warnRing) {
+          h.warnRing.material.color.setHex(st.active ? 0xff2200 : st.telegraphed ? 0xffbb22 : 0x6b5a4e)
+          h.warnRing.material.opacity = st.active ? 0.95 : st.telegraphed ? 0.45 + Math.sin(hTime * 18) * 0.35 : 0.25
+        }
+        if (h.plume) {
+          h.plume.visible = st.active
+          if (st.active) h.plume.scale.set(1, 0.8 + Math.sin(hTime * 24) * 0.28, 1)
+        }
+      } else if (h.kind === 'rolling_log') {
+        h.mesh.position.set(p.x, p.y + 0.78, p.z)
+        h.mesh.rotation.x += dt * 4.2
+      } else {
+        h.mesh.position.set(p.x, p.y + 1 + Math.abs(Math.sin(this.time * 3 + h.phase)) * 0.5, p.z)
+        h.mesh.rotation.y += dt * 1.2
+        h.mesh.rotation.z += dt * 0.8
+      }
     }
   }
 }

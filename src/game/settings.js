@@ -1,3 +1,6 @@
+import { normalizeControls, cloneDefaultControls } from './controls.js'
+import { normalizeColorblindMode, normalizeReducedMotion, normalizeUiScale } from './accessibility.js'
+
 /**
  * Quality presets and player settings.
  * Every value here is used by the engine or the UI, so no setting is decorative.
@@ -50,7 +53,7 @@ export const QUALITY_PRESETS = {
   },
 }
 
-export const FPS_OPTIONS = [30, 60, 90, 120]
+export const FPS_OPTIONS = [0, 30, 60, 90, 120] // 0 = Display (uncapped)
 
 const num = (v, lo, hi, fallback) => {
   const n = Number(v)
@@ -60,7 +63,7 @@ const num = (v, lo, hi, fallback) => {
 
 export const DEFAULT_SETTINGS = {
   // Graphics
-  quality: 'high',
+  quality: 'auto',
   resolution: 100,
   fpsCap: 60,
   shadows: true,
@@ -75,6 +78,7 @@ export const DEFAULT_SETTINGS = {
   sfx: 0.8,
   muted: false,
   // Controls
+  cameraMode: 'chase',
   steerSensitivity: 1,
   cameraSensitivity: 1,
   invertCamera: false,
@@ -86,11 +90,27 @@ export const DEFAULT_SETTINGS = {
   touchOpacity: 0.65,
   touchDrift: true,
   touchItem: true,
+  touchReset: true,
+  // Assists & Onboarding
+  steerAssist: 'off',
+  brakeAssist: false,
+  autoThrottle: false,
+  racingLine: false,
+  tutorialDone: false,
+  // Accessibility
+  colorblindMode: 'off',
+  highContrast: false,
+  uiScale: 1,
+  reducedMotion: 'auto',
+  // Cosmetics
+  paintId: 'stock',
+  // Remappable Controls
+  controls: cloneDefaultControls(),
 }
 
 export function normalizeSettings(raw = {}) {
   const s = { ...DEFAULT_SETTINGS, ...(raw || {}) }
-  if (!QUALITY_PRESETS[s.quality]) s.quality = 'high'
+  if (s.quality !== 'auto' && !QUALITY_PRESETS[s.quality]) s.quality = 'auto'
   s.resolution = num(s.resolution, 50, 150, 100)
   s.fpsCap = FPS_OPTIONS.includes(Number(s.fpsCap)) ? Number(s.fpsCap) : 60
   s.master = num(s.master, 0, 1, 1)
@@ -103,6 +123,7 @@ export function normalizeSettings(raw = {}) {
   s.windStrength = num(s.windStrength, 0, 2, 1)
   if (!['auto', 'day', 'sunset', 'night'].includes(s.timeOfDay)) s.timeOfDay = 'auto'
   if (!['clear', 'rain', 'storm'].includes(s.weather)) s.weather = 'clear'
+  if (!['chase', 'far', 'bumper'].includes(s.cameraMode)) s.cameraMode = 'chase'
   s.shadows = !!s.shadows
   s.bloom = !!s.bloom
   s.motionFx = !!s.motionFx
@@ -112,6 +133,18 @@ export function normalizeSettings(raw = {}) {
   s.vibration = !!s.vibration
   s.touchDrift = !!s.touchDrift
   s.touchItem = !!s.touchItem
+  s.touchReset = s.touchReset !== false
+  s.steerAssist = ['off', 'standard', 'high'].includes(s.steerAssist) ? s.steerAssist : 'off'
+  s.brakeAssist = !!s.brakeAssist
+  s.autoThrottle = !!s.autoThrottle
+  s.racingLine = !!s.racingLine
+  s.tutorialDone = !!s.tutorialDone
+  s.colorblindMode = normalizeColorblindMode(s.colorblindMode)
+  s.highContrast = !!s.highContrast
+  s.uiScale = normalizeUiScale(s.uiScale)
+  s.reducedMotion = normalizeReducedMotion(s.reducedMotion)
+  s.paintId = typeof s.paintId === 'string' && s.paintId ? s.paintId : 'stock'
+  s.controls = normalizeControls(s.controls)
   if (!['auto', 'on', 'off'].includes(s.touchMode)) s.touchMode = 'auto'
   if (!['split', 'left', 'right'].includes(s.touchLayout)) s.touchLayout = 'split'
   return s

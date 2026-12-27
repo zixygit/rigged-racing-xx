@@ -1,22 +1,45 @@
-import React, { useCallback, useEffect, useRef, useState } from 'react'
-import { Game } from './game/engine.js'
+import React, { Suspense, lazy, useCallback, useEffect, useRef, useState } from 'react'
 import { normalizeSettings } from './game/settings.js'
-import { ITEMS } from './game/data.js'
-import { formatTime } from './game/utils.js'
-import { loadBests, saveTime } from './ui/common.jsx'
+import { ITEMS, getBuggy, getPaint } from './game/data.js'
+import { formatTime } from './game/math.js'
+import { loadBests, saveTime, clearBests } from './ui/common.jsx'
+import { queryRecords, saveTimeTrialRecord } from './game/records.js'
+import { getActionHint } from './game/controls.js'
+import { isReducedMotionActive, readPrefersReducedMotion, effectiveMotionFx } from './game/accessibility.js'
+import {
+  getUtcDateKey,
+  getMsUntilUtcMidnight,
+  buildDailyChallenge,
+  loadDailyState,
+  getDailyBest,
+  saveDailyResult,
+} from './game/daily.js'
+import {
+  loadCupData,
+  saveCupData,
+  startNewCup,
+  recordCupRoundResult,
+  getCup,
+} from './game/cups.js'
 import MainMenu from './ui/MainMenu.jsx'
-import Garage from './ui/Garage.jsx'
-import TrackSelect from './ui/TrackSelect.jsx'
-import Settings from './ui/Settings.jsx'
-import Leaderboard from './ui/Leaderboard.jsx'
 import HUD from './ui/HUD.jsx'
-import PauseMenu from './ui/PauseMenu.jsx'
-import Results from './ui/Results.jsx'
-import VantaBackdrop from './ui/VantaBackdrop.jsx'
 import TouchControls from './ui/TouchControls.jsx'
+import AccessibleModal from './ui/AccessibleModal.jsx'
+import ErrorBoundary from './ui/ErrorBoundary.jsx'
+
+// Secondary screens and heavy Three.js Game engine are lazily code-split
+const Garage = lazy(() => import('./ui/Garage.jsx'))
+const CharacterSelect = lazy(() => import('./ui/CharacterSelect.jsx'))
+const Cups = lazy(() => import('./ui/Cups.jsx'))
+const TrackSelect = lazy(() => import('./ui/TrackSelect.jsx'))
+const Settings = lazy(() => import('./ui/Settings.jsx'))
+const Leaderboard = lazy(() => import('./ui/Leaderboard.jsx'))
+const PauseMenu = lazy(() => import('./ui/PauseMenu.jsx'))
+const Results = lazy(() => import('./ui/Results.jsx'))
+const VantaBackdrop = lazy(() => import('./ui/VantaBackdrop.jsx'))
 
 const STORAGE_KEY = 'tiderush.profile.v2'
-const MENU_SCREENS = ['menu', 'garage', 'tracks', 'settings', 'leaderboard']
+const MENU_SCREENS = ['menu', 'garage', 'drivers', 'cups', 'tracks', 'settings', 'leaderboard']
 
 const DEFAULT_PROFILE = {
   ...normalizeSettings(),
@@ -30,10 +53,25 @@ const DEFAULT_PROFILE = {
 function loadProfile() {
   try {
     const stored = JSON.parse(localStorage.getItem(STORAGE_KEY) || '{}')
-    // Old saves get every new setting at its default value.
     return { ...DEFAULT_PROFILE, ...stored, ...normalizeSettings(stored) }
   } catch {
     return { ...DEFAULT_PROFILE }
+  }
+}
+
+function saveProfileSafe(p) {
+  try {
+    localStorage.setItem(STORAGE_KEY, JSON.stringify(p))
+  } catch {
+    // Ignore quota or privacy-mode storage errors
+  }
+}
+
+function isPerfOverlayEnabled() {
+  try {
+    return typeof window !== 'undefined' && new URLSearchParams(window.location.search).get('perf') === '1'
+  } catch {
+    return false
   }
 }
 
@@ -56,66 +94,250 @@ export default function App() {
   const [pauseOpen, setPauseOpen] = useState(false)
   const [bests, setBests] = useState(loadBests)
   const [toast, setToast] = useState(null)
+  const [srAnnounce, setSrAnnounce] = useState('')
+  const [device, setDevice] = useState('keyboard')
+  const [rookiePrompt, setRookiePrompt] = useState(false)
+  const [loading, setLoading] = useState({ done: 0, total: 2, label: 'Starting 3D engine…', determinate: true })
+  const [webglError, setWebglError] = useState(null)
+  const [contextLost, setContextLost] = useState(false)
+  const [perfStats, setPerfStats] = useState(null)
+  const [cupData, setCupData] = useState(loadCupData)
+  const cupDataRef = useRef(cupData)
+  cupDataRef.current = cupData
+
+  const [utcDateKey, setUtcDateKey] = useState(() => getUtcDateKey())
+  const [dailyResetMs, setDailyResetMs] = useState(() => getMsUntilUtcMidnight())
+  const [dailyState, setDailyState] = useState(loadDailyState)
+  const dailyChallenge = buildDailyChallenge(utcDateKey)
+  const dailyBest = getDailyBest(dailyState, utcDateKey)
+
+  const deviceRef = useRef('keyboard')
+  deviceRef.current = device
+  const lastLaunchRef = useRef({ mode: 'race' })
+  const showPerf = isPerfOverlayEnabled()
+  const effectiveQuality = gameRef.current?.effectiveQualityId || (profile.quality === 'auto' ? 'medium' : profile.quality)
+  const reducedMotion = isReducedMotionActive(profile.reducedMotion, readPrefersReducedMotion())
+  const motionAllowed = effectiveMotionFx(profile.motionFx, profile.reducedMotion, readPrefersReducedMotion())
 
   const showToast = useCallback((msg) => {
     setToast(msg)
+    setSrAnnounce(msg)
     clearTimeout(toastTimer.current)
-    toastTimer.current = setTimeout(() => setToast(null), 2100)
+    toastTimer.current = setTimeout(() => setToast(null), 2200)
   }, [])
 
+  // Optional ?perf=1 diagnostic overlay (sampled at 2 Hz, hidden by default)
   useEffect(() => {
+    if (!showPerf) return
+    const id = setInterval(() => {
+      if (gameRef.current?.getPerfStats) setPerfStats(gameRef.current.getPerfStats())
+    }, 500)
+    return () => clearInterval(id)
+  }, [showPerf])
+
+  // UTC Daily rollover & countdown timer
+  useEffect(() => {
+    const syncUtc = () => {
+      const k = getUtcDateKey()
+      setUtcDateKey((prev) => (prev !== k ? k : prev))
+      setDailyResetMs(getMsUntilUtcMidnight())
+    }
+    const id = setInterval(syncUtc, 1000)
+    window.addEventListener('focus', syncUtc)
+    return () => {
+      clearInterval(id)
+      window.removeEventListener('focus', syncUtc)
+    }
+  }, [])
+
+  // Apply root accessibility attributes & UI scale
+  useEffect(() => {
+    const root = document.documentElement
+    root.dataset.highContrast = profile.highContrast ? 'true' : 'false'
+    root.dataset.reducedMotion = reducedMotion ? 'true' : 'false'
+    root.style.setProperty('--ui-scale', String(profile.uiScale || 1))
+  }, [profile.highContrast, profile.uiScale, reducedMotion])
+
+  // Dynamically import heavy Three.js Game engine after shell mounts
+  useEffect(() => {
+    let cancelled = false
+    let game = null
+    let unlockAudio = null
+
     const onEvent = (ev) => {
       if (ev.type === 'raceConfig') {
         setConfig(ev.config)
       } else if (ev.type === 'finish') {
-        setResults(ev.results)
-        setPauseOpen(false)
-        setScreen('results')
-        const me = ev.results.racers.find((r) => r.isPlayer)
+        const res = ev.results
+        if (res.rookieRun) {
+          setProfile((p) => ({ ...p, tutorialDone: true }))
+          setResults(res)
+          setPauseOpen(false)
+          setScreen('results')
+          showToast("You're ready to race!")
+          return
+        }
+        if (res.mode === 'timeTrial') {
+          const tt = saveTimeTrialRecord({
+            trackId: res.trackId,
+            buggyId: res.buggyId,
+            driverId: res.driverId,
+            laps: res.laps,
+            weather: res.weather,
+            assisted: res.assisted,
+            time: res.time,
+            bestLap: res.bestLap,
+          })
+          setResults({
+            ...res,
+            ttImprovedTotal: tt.improvedTotal,
+            ttImprovedLap: tt.improvedLap,
+            ttDeltaTotal: tt.deltaTotal,
+          })
+          setPauseOpen(false)
+          setScreen('results')
+          if (tt.improvedTotal) showToast('New Time Trial Personal Best!')
+          return
+        }
+        if (res.mode === 'daily') {
+          const d = saveDailyResult(res.dailyDateKey || getUtcDateKey(), res)
+          setDailyState(d.state)
+          setResults({
+            ...res,
+            dailyBestTime: d.best?.bestTime ?? res.time,
+            dailyImproved: d.improved,
+          })
+          setPauseOpen(false)
+          setScreen('results')
+          showToast(d.improved ? 'New Daily Challenge best!' : 'Daily Challenge finished!')
+          return
+        }
+        if (res.mode === 'cup' && res.cupId && res.roundIdx != null && cupDataRef.current.active) {
+          const updated = recordCupRoundResult(
+            cupDataRef.current.active,
+            cupDataRef.current.progress,
+            res.roundIdx,
+            res
+          )
+          const nextData = { active: updated.cupState, progress: updated.progress }
+          saveCupData(nextData)
+          setCupData(nextData)
+          setResults(res)
+          setPauseOpen(false)
+          setScreen('results')
+          showToast(`Cup Round ${res.roundIdx + 1} complete — P${res.position}!`)
+          return
+        }
+        const me = res.racers.find((r) => r.isPlayer)
+        const carDef = getBuggy(res.buggyId || profileRef.current.buggy)
         const entry = {
-          time: ev.results.time,
-          name: me ? me.name : 'Racer',
-          buggy: profileRef.current.buggy,
-          position: ev.results.position,
-          difficulty: ev.results.difficulty,
+          time: res.time,
+          bestLap: res.bestLap,
+          name: me ? me.name : 'You',
+          buggy: carDef.id,
+          driverId: res.driverId || profileRef.current.driver,
+          carClass: carDef.tier,
+          laps: res.laps,
+          position: res.position,
+          difficulty: res.difficulty,
+          weather: res.weather || profileRef.current.weather || 'clear',
+          assisted: !!res.assisted,
           date: Date.now(),
         }
-        setBests(saveTime(ev.results.trackId, entry))
+        const { all, isPersonalBest } = saveTime(res.trackId, entry)
+        setBests(all)
+        setResults({ ...res, isPersonalBest })
+        setPauseOpen(false)
+        setScreen('results')
+        showToast(isPersonalBest ? (entry.assisted ? 'New assisted personal best!' : 'New personal best!') : `Finished P${res.position}!`)
       } else if (ev.type === 'lap') {
-        showToast(`Lap ${ev.lap}/${ev.laps}${ev.lastLap ? ' · ' + formatTime(ev.lastLap) : ''}`)
+        const msg = ev.lap === ev.laps ? `Final lap!${ev.lastLap ? ' · ' + formatTime(ev.lastLap) : ''}` : `Lap ${ev.lap}/${ev.laps}${ev.lastLap ? ' · ' + formatTime(ev.lastLap) : ''}`
+        showToast(msg)
       } else if (ev.type === 'pickup') {
-        showToast(`${ITEMS[ev.item].icon} ${ITEMS[ev.item].name} ready — press SPACE`)
+        const keyLabel = getActionHint('item', deviceRef.current, profileRef.current.controls)
+        showToast(`${ITEMS[ev.item].icon} ${ITEMS[ev.item].name} ready — ${keyLabel}`)
       } else if (ev.type === 'hit') {
         showToast(`You hit ${ev.name}!`)
+      } else if (ev.type === 'cutDetected') {
+        showToast('Missed checkpoints — back to last sector!')
       } else if (ev.type === 'respawn') {
         showToast('Back on track!')
       } else if (ev.type === 'useItem' && ev.item === 'rocket') {
         showToast(ev.targetName ? `Rocket locked on ${ev.targetName}!` : 'Rocket launched!')
+      } else if (ev.type === 'incomingRocket') {
+        showToast(`⚠ ${ev.attacker} fired a rocket at you!`)
+      } else if (ev.type === 'rocketDodged') {
+        showToast('Rocket lock broken!')
+      } else if (ev.type === 'shieldBlock') {
+        showToast(`Shield blocked ${ev.source}!`)
+      } else if (ev.type === 'shieldBlockOther') {
+        showToast(`${ev.name}'s shield blocked your rocket!`)
+      } else if (ev.type === 'launchBoost') {
+        showToast('PERFECT START! LAUNCH BOOST!')
       } else if (ev.type === 'go') {
         showToast('GO!')
       }
     }
 
-    const game = new Game(canvasRef.current, { onHud: setHud, onEvent })
-    gameRef.current = game
-    game.applySettings(profileRef.current)
-    game.showAttract(profileRef.current.buggy, profileRef.current.driver)
+    const boot = async () => {
+      try {
+        const mod = await import('./game/engine.js')
+        if (cancelled || !canvasRef.current) return
+        setLoading({ done: 1, total: 2, label: 'Loading island showcase…', determinate: true })
+        game = new mod.Game(canvasRef.current, {
+          onHud: setHud,
+          onEvent,
+          onPauseRequest: () => {
+            if (screenRef.current === 'race') {
+              setPauseOpen((prev) => {
+                const next = !prev
+                if (next) gameRef.current?.pause()
+                else gameRef.current?.resume()
+                return next
+              })
+            }
+          },
+          onDeviceChange: (dev) => setDevice(dev),
+          onLoading: (snap) => {
+            if (!cancelled) setLoading(snap)
+          },
+          onContextState: (st) => {
+            if (cancelled) return
+            setContextLost(st === 'lost')
+            if (st === 'lost') setPauseOpen(true)
+          },
+        })
+        gameRef.current = game
+        game.applySettings(profileRef.current)
+        game.showAttract(profileRef.current.buggy, profileRef.current.driver)
+        setLoading(null)
 
-    const unlockAudio = () => game.initAudio()
-    window.addEventListener('pointerdown', unlockAudio, { once: true })
-    window.addEventListener('keydown', unlockAudio, { once: true })
+        unlockAudio = () => game?.initAudio()
+        window.addEventListener('pointerdown', unlockAudio, { once: true })
+        window.addEventListener('keydown', unlockAudio, { once: true })
+      } catch (err) {
+        if (!cancelled) {
+          setLoading(null)
+          setWebglError(err?.message || 'WebGL is unavailable or failed to initialize on this device.')
+        }
+      }
+    }
+    boot()
 
     return () => {
-      window.removeEventListener('pointerdown', unlockAudio)
-      window.removeEventListener('keydown', unlockAudio)
+      cancelled = true
+      if (unlockAudio) {
+        window.removeEventListener('pointerdown', unlockAudio)
+        window.removeEventListener('keydown', unlockAudio)
+      }
       clearTimeout(toastTimer.current)
-      game.dispose()
+      game?.dispose()
       gameRef.current = null
     }
   }, [showToast])
 
   useEffect(() => {
-    localStorage.setItem(STORAGE_KEY, JSON.stringify(profile))
+    saveProfileSafe(profile)
     gameRef.current?.applySettings(profile)
   }, [profile])
 
@@ -125,16 +347,20 @@ export default function App() {
     }
   }, [screen, profile.buggy, profile.driver])
 
-  const startRace = useCallback(() => {
+  const startRace = useCallback((opts = {}) => {
     const p = profileRef.current
     const game = gameRef.current
-    if (!game) return
+    if (!game || game.isLoadingRace) return
+    lastLaunchRef.current = opts
+    const rookieRun = !!opts.rookieRun
+    const isTT = opts.mode === 'timeTrial'
+    setRookiePrompt(false)
     game.initAudio()
     setResults(null)
     setHud({
       speed: 0,
       lap: 1,
-      laps: p.laps,
+      laps: opts.laps ?? (rookieRun ? 1 : p.laps),
       position: 1,
       total: 1,
       item: null,
@@ -143,19 +369,108 @@ export default function App() {
       countdown: 0,
       phase: 'countdown',
       raceTime: 0,
+      currentLapTime: 0,
       bestLap: null,
       racers: [],
+      rookieRun,
+      timeTrial: isTT,
+      resetReady: true,
     })
     setPauseOpen(false)
     setScreen('race')
     game.startRace({
-      trackId: p.track,
-      buggyId: p.buggy,
-      driverId: p.driver,
-      laps: p.laps,
-      difficulty: p.difficulty,
+      mode: opts.mode || 'race',
+      trackId: opts.trackId || (rookieRun ? 'cove' : p.track),
+      buggyId: opts.buggyId || p.buggy,
+      driverId: opts.driverId || p.driver,
+      laps: opts.laps ?? (rookieRun ? 1 : p.laps),
+      difficulty: opts.difficulty || p.difficulty,
+      weather: opts.weather || (rookieRun ? 'clear' : p.weather),
+      seed: opts.seed,
+      rookieRun,
+      dailyDateKey: opts.dailyDateKey || null,
+      cupId: opts.cupId || null,
+      roundIdx: opts.roundIdx ?? null,
+      cupRoster: opts.cupRoster || null,
+      paintOverride: getPaint(p.paintId),
     })
   }, [])
+
+  const handleCancelLoading = useCallback(() => {
+    gameRef.current?.cancelLoading()
+    gameRef.current?.stopRace()
+    setPauseOpen(false)
+    setHud(null)
+    setScreen('menu')
+  }, [])
+
+  const handlePlayClick = useCallback(() => {
+    if (!profileRef.current.tutorialDone) {
+      setRookiePrompt(true)
+      return
+    }
+    startRace({ mode: 'race' })
+  }, [startRace])
+
+  const handlePlayDaily = useCallback(() => {
+    const d = buildDailyChallenge(getUtcDateKey())
+    startRace({
+      mode: 'daily',
+      trackId: d.trackId,
+      buggyId: d.buggyId,
+      driverId: d.driverId,
+      laps: d.laps,
+      difficulty: d.difficulty,
+      weather: d.weather,
+      seed: d.seed,
+      dailyDateKey: d.dateKey,
+    })
+  }, [startRace])
+
+  const handleStartCup = useCallback((cupId) => {
+    const p = profileRef.current
+    const active = startNewCup(cupId, p.buggy, p.driver)
+    const next = { ...cupDataRef.current, active }
+    saveCupData(next)
+    setCupData(next)
+  }, [])
+
+  const handlePlayCupRound = useCallback((roundIdx) => {
+    const active = cupDataRef.current.active
+    if (!active) return
+    const cup = getCup(active.cupId)
+    const r = cup.rounds[roundIdx]
+    if (!r) return
+    startRace({
+      mode: 'cup',
+      trackId: r.trackId,
+      buggyId: active.playerCarId,
+      driverId: active.playerDriverId,
+      laps: r.laps,
+      difficulty: r.difficulty,
+      weather: r.weather,
+      seed: (cup.seed + roundIdx * 997) >>> 0,
+      cupId: cup.id,
+      roundIdx,
+      cupRoster: active.roster,
+    })
+  }, [startRace])
+
+  const handleAbandonCup = useCallback(() => {
+    const next = { ...cupDataRef.current, active: null }
+    saveCupData(next)
+    setCupData(next)
+  }, [])
+
+  const skipTutorialToMenu = useCallback(() => {
+    gameRef.current?.stopRace()
+    setProfile((p) => ({ ...p, tutorialDone: true }))
+    setRookiePrompt(false)
+    setPauseOpen(false)
+    setHud(null)
+    setScreen('menu')
+    showToast("You're ready to race!")
+  }, [showToast])
 
   const togglePause = useCallback(() => {
     if (screenRef.current !== 'race') return
@@ -169,7 +484,7 @@ export default function App() {
 
   useEffect(() => {
     const onKey = (e) => {
-      if (e.code === 'Escape') togglePause()
+      if (e.code === 'Escape' && !gameRef.current?.capturingBinding) togglePause()
     }
     window.addEventListener('keydown', onKey)
     return () => window.removeEventListener('keydown', onKey)
@@ -196,106 +511,277 @@ export default function App() {
 
   const updateProfile = (patch) => setProfile((p) => ({ ...p, ...patch }))
 
-  const bestForTrack = bests[profile.track]?.[0]?.time
+  const bestForTrack = queryRecords(bests, {
+    trackId: profile.track,
+    laps: profile.laps,
+    difficulty: profile.difficulty,
+    carClass: getBuggy(profile.buggy).tier,
+    weather: profile.weather || 'clear',
+    assisted: false,
+  })[0]?.time
   const coarsePointer =
     typeof window !== 'undefined' && window.matchMedia && window.matchMedia('(pointer: coarse)').matches
   const touchVisible = profile.touchMode === 'on' || (profile.touchMode === 'auto' && coarsePointer)
 
   return (
-    <div className="app">
-      <canvas ref={canvasRef} className="sceneCanvas" />
-      <div className={`sceneScrim ${MENU_SCREENS.includes(screen) ? 'show' : ''}`} />
-      {MENU_SCREENS.includes(screen) && <VantaBackdrop />}
-
-      {screen === 'menu' && (
-        <MainMenu
-          profile={profile}
-          onPlay={startRace}
-          onNav={setScreen}
-          onToggleMusic={toggleMusic}
-          onToggleSfx={toggleSfx}
-          best={bestForTrack}
+    <ErrorBoundary onReset={quitToMenu}>
+      <div className="app">
+        <canvas
+          ref={canvasRef}
+          className="sceneCanvas"
+          role="img"
+          aria-label="3D racing game view for Tide Rush"
         />
-      )}
+        <div className={`sceneScrim ${MENU_SCREENS.includes(screen) ? 'show' : ''}`} aria-hidden="true" />
+        <Suspense fallback={null}>
+          {MENU_SCREENS.includes(screen) && <VantaBackdrop reducedMotion={reducedMotion} />}
+        </Suspense>
 
-      {screen === 'garage' && (
-        <div className="screenWrap">
-          <Garage profile={profile} onSelect={(buggy) => updateProfile({ buggy })} onBack={() => setScreen('menu')} />
-        </div>
-      )}
+        {webglError && (
+          <div className="modalScrim">
+            <div className="modal" role="alertdialog" aria-modal="true" aria-labelledby="webgl-err-title">
+              <div className="kicker">Graphics unavailable</div>
+              <h2 id="webgl-err-title">WebGL could not start</h2>
+              <p>{webglError}</p>
+              <button className="primaryBtn" onClick={() => window.location.reload()}>
+                Reload Page
+              </button>
+            </div>
+          </div>
+        )}
 
-      {screen === 'tracks' && (
-        <div className="screenWrap">
-          <TrackSelect
+        {contextLost && (
+          <div className="modalScrim">
+            <div className="modal" role="alertdialog" aria-modal="true" aria-labelledby="ctx-lost-title">
+              <div className="kicker">Graphics paused</div>
+              <h2 id="ctx-lost-title">WebGL context lost</h2>
+              <p>Waiting for the GPU to restore… or reload if it stays blank.</p>
+              <button className="primaryBtn" onClick={() => window.location.reload()}>
+                Reload Game
+              </button>
+            </div>
+          </div>
+        )}
+
+        {loading && (
+          <div className="loadingOverlay" role="status" aria-live="polite">
+            <div className="loadingCard">
+              <div className="kicker">Tide Rush</div>
+              <strong>{loading.label}</strong>
+              <div
+                className="loadingTrack"
+                role="progressbar"
+                aria-valuemin={0}
+                aria-valuemax={loading.total}
+                aria-valuenow={loading.done}
+              >
+                <div
+                  className="loadingFill"
+                  style={{ width: `${Math.round((loading.done / Math.max(1, loading.total)) * 100)}%` }}
+                />
+              </div>
+              <div className="loadingMeta">{loading.done} / {loading.total} steps</div>
+              {screen === 'race' && (
+                <button className="ghostBtn small" onClick={handleCancelLoading}>
+                  Cancel
+                </button>
+              )}
+            </div>
+          </div>
+        )}
+
+        {screen === 'menu' && (
+          <MainMenu
             profile={profile}
-            bests={bests}
-            onSelect={(track) => updateProfile({ track })}
-            onBack={() => setScreen('menu')}
+            device={device}
+            daily={dailyChallenge}
+            dailyBest={dailyBest}
+            dailyResetMs={dailyResetMs}
+            onPlay={handlePlayClick}
+            onTimeTrial={() => startRace({ mode: 'timeTrial' })}
+            onPlayDaily={handlePlayDaily}
+            onRookieRun={() => startRace({ rookieRun: true })}
+            onNav={setScreen}
+            onToggleMusic={toggleMusic}
+            onToggleSfx={toggleSfx}
+            onChangeDifficulty={(difficulty) => updateProfile({ difficulty })}
+            best={bestForTrack}
           />
-        </div>
-      )}
+        )}
 
-      {screen === 'settings' && (
-        <div className="screenWrap">
-          <Settings profile={profile} onChange={updateProfile} onBack={() => setScreen('menu')} />
-        </div>
-      )}
+        {rookiePrompt && (
+          <AccessibleModal titleId="rookie-title" className="rookieModal" onClose={() => setRookiePrompt(false)}>
+            <div className="kicker">First-time driver</div>
+            <h2 id="rookie-title">Try the Rookie Run?</h2>
+            <p>
+              Take one relaxed warm-up lap on <b>Sunset Cove</b> with no AI rivals or items to learn launch boost, braking, drifting, and track recovery.
+            </p>
+            <div className="btnCol">
+              <button className="primaryBtn" onClick={() => startRace({ rookieRun: true })}>
+                Start Rookie Run
+              </button>
+              <button
+                className="ghostBtn"
+                onClick={() => {
+                  setProfile((p) => ({ ...p, tutorialDone: true }))
+                  setRookiePrompt(false)
+                  startRace({ mode: 'race' })
+                }}
+              >
+                Skip & Race Now
+              </button>
+            </div>
+          </AccessibleModal>
+        )}
 
-      {screen === 'leaderboard' && (
-        <div className="screenWrap">
-          <Leaderboard
-            bests={bests}
-            activeTrack={profile.track}
-            onBack={() => setScreen('menu')}
-            onClear={() => {
-              localStorage.removeItem('tiderush.times.v2')
-              setBests({})
-            }}
-          />
-        </div>
-      )}
+        <Suspense fallback={<div className="screenWrap"><div className="loadingCard">Loading view…</div></div>}>
+          {screen === 'garage' && (
+            <div className="screenWrap">
+              <Garage
+                profile={profile}
+                cupProgress={cupData.progress}
+                onSelect={(buggy) => updateProfile({ buggy })}
+                onSelectPaint={(paintId) => updateProfile({ paintId })}
+                onOpenDrivers={() => setScreen('drivers')}
+                onBack={() => setScreen('menu')}
+              />
+            </div>
+          )}
 
-      {screen === 'race' && (
-        <>
-          <HUD
-            hud={hud}
-            config={config}
-            motionFx={profile.motionFx}
-            onPause={togglePause}
-            onUseItem={() => gameRef.current?.useItem()}
-          />
-          {touchVisible && (
-            <TouchControls
-              settings={profile}
-              onInput={(patch) => gameRef.current?.setTouchInput(patch)}
-              onItem={() => gameRef.current?.useItem()}
-              hasItem={!!hud?.item}
+          {screen === 'drivers' && (
+            <div className="screenWrap">
+              <CharacterSelect
+                profile={profile}
+                onSelect={(driver) => updateProfile({ driver })}
+                onBack={() => setScreen('menu')}
+              />
+            </div>
+          )}
+
+          {screen === 'cups' && (
+            <div className="screenWrap">
+              <Cups
+                cupData={cupData}
+                onStartCup={handleStartCup}
+                onPlayRound={handlePlayCupRound}
+                onAbandon={handleAbandonCup}
+                onBack={() => setScreen('menu')}
+              />
+            </div>
+          )}
+
+          {screen === 'tracks' && (
+            <div className="screenWrap">
+              <TrackSelect
+                profile={profile}
+                bests={bests}
+                onSelect={(track) => updateProfile({ track })}
+                onBack={() => setScreen('menu')}
+              />
+            </div>
+          )}
+
+          {screen === 'settings' && (
+            <div className="screenWrap">
+              <Settings
+                profile={profile}
+                effectiveQuality={effectiveQuality}
+                device={device}
+                onChange={updateProfile}
+                onCapturingChange={(flag) => {
+                  if (gameRef.current) gameRef.current.capturingBinding = flag
+                }}
+                onReplayTutorial={() => startRace({ rookieRun: true })}
+                onBack={() => setScreen('menu')}
+              />
+            </div>
+          )}
+
+          {screen === 'leaderboard' && (
+            <div className="screenWrap">
+              <Leaderboard
+                bests={bests}
+                activeTrack={profile.track}
+                defaultLaps={profile.laps}
+                defaultDifficulty={profile.difficulty}
+                defaultWeather={profile.weather || 'clear'}
+                onBack={() => setScreen('menu')}
+                onClear={() => {
+                  setBests(clearBests())
+                }}
+              />
+            </div>
+          )}
+        </Suspense>
+
+        {screen === 'race' && (
+          <>
+            <HUD
+              hud={hud}
+              config={config}
+              motionFx={motionAllowed}
+              device={device}
+              controls={profile.controls}
+              colorblindMode={profile.colorblindMode}
+              onPause={togglePause}
+              onUseItem={() => gameRef.current?.useItem()}
+              onSkipTutorial={skipTutorialToMenu}
+            />
+            {touchVisible && (
+              <TouchControls
+                settings={profile}
+                onInput={(patch) => gameRef.current?.setTouchInput(patch)}
+                onItem={() => gameRef.current?.useItem()}
+                onReset={() => gameRef.current?.requestReset()}
+                hasItem={!!hud?.item}
+                resetReady={hud?.resetReady !== false}
+              />
+            )}
+            <Suspense fallback={null}>
+              {pauseOpen && (
+                <PauseMenu
+                  profile={profile}
+                  device={device}
+                  onChange={updateProfile}
+                  onResume={togglePause}
+                  onRestart={() => startRace(lastLaunchRef.current)}
+                  onQuit={quitToMenu}
+                />
+              )}
+            </Suspense>
+          </>
+        )}
+
+        <Suspense fallback={null}>
+          {screen === 'results' && (
+            <Results
+              results={results}
+              onRestart={() => startRace(lastLaunchRef.current)}
+              onTracks={() => setScreen('tracks')}
+              onContinueCup={() => {
+                gameRef.current?.stopRace()
+                setScreen('cups')
+              }}
+              onMenu={quitToMenu}
             />
           )}
-          {pauseOpen && (
-            <PauseMenu
-              profile={profile}
-              onChange={updateProfile}
-              onResume={togglePause}
-              onRestart={startRace}
-              onQuit={quitToMenu}
-            />
-          )}
-        </>
-      )}
+        </Suspense>
 
-      {screen === 'results' && (
-        <Results
-          results={results}
-          onRestart={startRace}
-          onTracks={() => {
-            setScreen('tracks')
-          }}
-          onMenu={quitToMenu}
-        />
-      )}
+        {showPerf && perfStats && (
+          <div className="perfHud" aria-hidden="true">
+            FPS {perfStats.fps} / {perfStats.cap === 0 ? 'Display' : perfStats.cap} · {perfStats.effectiveQuality.toUpperCase()} ({perfStats.renderScale}x) · {perfStats.reason}
+          </div>
+        )}
 
-      {toast && <div className="toast">{toast}</div>}
-    </div>
+        {toast && (
+          <div className="toast" role="status" aria-live="polite">
+            {toast}
+          </div>
+        )}
+        <div className="sr-only" role="status" aria-live="polite">
+          {srAnnounce}
+        </div>
+      </div>
+    </ErrorBoundary>
   )
 }

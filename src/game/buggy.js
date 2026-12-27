@@ -20,6 +20,17 @@ function getBlobTexture() {
 }
 import { clamp, lerp, wrapAngle } from './utils.js'
 import { loadCarModel } from './assets.js'
+import { upgradeCarMaterials } from './carPaint.js'
+import { createLapState, stepLapState, getResetTargetIdx, getValidatedProgress } from './checkpoints.js'
+import {
+  CURB_WIDTH,
+  classifySurface,
+  surfaceSpeedFactor,
+  surfaceGripFactor,
+  surfaceDragFactor,
+  driftChargeRate,
+} from './surface.js'
+import { sampleSurfaceZone } from './trackFeatures.js'
 
 const UP = new THREE.Vector3(0, 1, 0)
 
@@ -382,14 +393,9 @@ function attachCarModel(parts, gltfScene, def) {
     if (o.isMesh) {
       o.castShadow = true
       o.receiveShadow = true
-      const mats = Array.isArray(o.material) ? o.material : [o.material]
-      for (const m of mats) {
-        if (!m) continue
-        if ('envMapIntensity' in m) m.envMapIntensity = 1.15
-        if (m.transparent) m.depthWrite = false
-      }
     }
   })
+  const reflectiveMats = upgradeCarMaterials(def.id, clone)
 
   // Hide procedural placeholder geometry (keep flames!)
   for (const child of [...parts.body.children]) {
@@ -432,6 +438,7 @@ function attachCarModel(parts, gltfScene, def) {
 
   parts.body.add(clone)
   parts.model = clone
+  parts.reflectiveMats = reflectiveMats
   if (newWheels.length) {
     parts.wheels = newWheels
     parts.steerGroups = newSteerGroups
@@ -456,15 +463,30 @@ function attachCarModel(parts, gltfScene, def) {
 /**
  * Arcade vehicle: simple, predictable, drift-friendly physics.
  */
+const BASE_CONDITION = { grip: 1, brake: 1, speed: 1, accel: 1, driftCharge: 1, slideDamp: 1 }
+
 export class Vehicle {
-  constructor(def, driver, track, isPlayer = false, name = '') {
+  constructor(def, driver, track, isPlayer = false, name = '', { headless = false, condition = null, paintOverride = null } = {}) {
     this.def = def
     this.driver = driver
+    this.driverBonus = {
+      driftChargeMul: driver?.bonus?.driftChargeMul ?? 1,
+      boostDurationMul: driver?.bonus?.boostDurationMul ?? 1,
+      brakeMul: driver?.bonus?.brakeMul ?? 1,
+      offroadGripMul: driver?.bonus?.offroadGripMul ?? 1,
+      launchWindowBonus: driver?.bonus?.launchWindowBonus ?? 0,
+    }
     this.track = track
     this.isPlayer = isPlayer
     this.name = name || driver.name
-    this.parts = buildBuggy(def, driver)
-    this.mesh = this.parts.root
+    this.headless = headless
+    this.paintOverride = paintOverride && paintOverride.color != null ? paintOverride : null
+    this.condition = condition ? { ...BASE_CONDITION, ...condition } : { ...BASE_CONDITION }
+    const visualDef = this.paintOverride
+      ? { ...def, color: this.paintOverride.color, accent: this.paintOverride.accent ?? def.accent, trim: this.paintOverride.trim ?? def.trim }
+      : def
+    this.parts = headless ? null : buildBuggy(visualDef, driver)
+    this.mesh = headless ? null : this.parts.root
     this.stats = { ...def.stats }
     this.boostPower = 1
 
@@ -486,38 +508,84 @@ export class Vehicle {
     this.item = null
     this.drifting = false
     this.driftCharge = 0
+    this.driftTier = 0
     this.driftJustBoosted = false
+    this.draft = 0
+    this.drafting = false
+    this.onCurb = false
+    this.surface = 'road'
     this.offroad = false
     this.airborne = false
     this.fallingOut = false
     this.justRespawned = false
     this.respawnFlash = 0
+    this.prevSkidL = null
+    this.prevSkidR = null
     this.lateral = 0
     this.wheelSpin = 0
     this.spinVisual = 0
-    this.bobSeed = Math.random() * 10
+    this.bobSeed = 0
     this.lastThrottle = 0
     this.aiLane = 0
     this.aiSkill = 1
+    this.aiItemCooldown = 0
+    this.padCooldown = 0
+    this.avgSpeed = def.stats.maxSpeed * 0.72
     this.lapStart = 0
     this.lastLap = null
     this.bestLap = null
     this.justCrossed = 0
+    this.cutDetected = false
+    this.resetCooldown = 0
+    this.resetHold = 0
+    this.spawnIdx = 0
+    this.spawnLat = 0
+    this.lapState = createLapState(0, track.N)
     this.totalLaps = 3
     this.awaitingStart = false
     this.disposed = false
 
-    if (def.model) {
+    if (!headless && def.model) {
       loadCarModel(def.model).then((scene) => {
         if (!scene || this.disposed) return
         attachCarModel(this.parts, scene, def)
+        if (this.paintOverride) this.applyPaintOverride(this.paintOverride)
       })
+    }
+  }
+
+  applyPaintOverride(paint) {
+    this.paintOverride = paint && paint.color != null ? paint : null
+    if (!this.parts?.reflectiveMats || !this.paintOverride) return
+    const col = new THREE.Color(this.paintOverride.color)
+    const finish = this.paintOverride.finish || 'metallic'
+    for (const m of this.parts.reflectiveMats) {
+      if (m.userData?.isGlass) continue
+      m.color.copy(col)
+      if (finish === 'matte') {
+        m.metalness = 0.08
+        m.roughness = 0.72
+        if ('clearcoat' in m) m.clearcoat = 0.06
+        if (m.uniforms?.uFlakeStrength) m.uniforms.uFlakeStrength.value = 0.05
+      } else if (finish === 'gloss') {
+        m.metalness = 0.18
+        m.roughness = 0.18
+        if ('clearcoat' in m) m.clearcoat = 1.0
+      } else {
+        m.metalness = 0.78
+        m.roughness = 0.24
+        if ('clearcoat' in m) m.clearcoat = 1.0
+      }
+      m.needsUpdate = true
     }
   }
 
   placeAt(idx, lateral) {
     this.idx = ((idx % this.track.N) + this.track.N) % this.track.N
     this.prevIdx = this.idx
+    this.spawnIdx = this.idx
+    this.spawnLat = lateral
+    this.lapState = createLapState(this.idx, this.track.N)
     this.track.samplePos(this.idx, lateral, this.pos)
     this.heading = this.track.headingAt(this.idx)
     this.speed = 0
@@ -527,11 +595,21 @@ export class Vehicle {
     this.airborne = false
     this.fallingOut = false
     this.driftCharge = 0
+    this.driftTier = 0
     this.driftJustBoosted = false
+    this.draft = 0
+    this.drafting = false
+    this.onCurb = false
+    this.surface = 'road'
+    this.prevSkidL = null
+    this.prevSkidR = null
     this.justRespawned = false
     this.respawnFlash = 0
-    this.lap = 1
-    this.awaitingStart = this.idx > this.track.N * 0.75
+    this.resetCooldown = 0
+    this.resetHold = 0
+    this.cutDetected = false
+    this.lap = this.lapState.lap
+    this.awaitingStart = this.lapState.awaitingStart
     this.finished = false
     this.finishTime = null
     this.boost = 0
@@ -540,8 +618,14 @@ export class Vehicle {
     this.shieldTimer = 0
     this.justCrossed = 0
     this.pos.y = this.track.centers[this.idx].y
-    this.mesh.position.copy(this.pos)
-    this.mesh.rotation.set(0, this.heading, 0)
+    if (this.mesh) {
+      this.mesh.position.copy(this.pos)
+      this.mesh.rotation.set(0, this.heading, 0)
+    }
+  }
+
+  validatedProgress() {
+    return getValidatedProgress(this.lapState, this.idx)
   }
 
   applyHit(strength = 1) {
@@ -555,20 +639,34 @@ export class Vehicle {
     return 'hit'
   }
 
-  resetToTrack() {
-    this.track.samplePos(this.idx, 0, this.pos)
-    this.pos.y = this.track.centers[this.idx].y
-    this.heading = this.track.headingAt(this.idx)
+  resetToTrack({ force = false } = {}) {
+    if (!force && this.resetCooldown > 0) return false
+    const targetIdx = getResetTargetIdx(this.lapState)
+    const targetLat = this.lapState.lastCheckpointIdx != null ? 0 : this.spawnLat
+    this.idx = targetIdx
+    this.prevIdx = targetIdx
+    this.track.samplePos(targetIdx, targetLat, this.pos)
+    this.pos.y = this.track.centers[targetIdx].y
+    this.heading = this.track.headingAt(targetIdx)
     this.speed = 0
     this.vy = 0
     this.slip = 0
+    this.steer = 0
     this.spin = 0
     this.drifting = false
     this.driftCharge = 0
+    this.driftTier = 0
+    this.draft = 0
+    this.drafting = false
+    this.prevSkidL = null
+    this.prevSkidR = null
     this.airborne = false
     this.fallingOut = false
     this.justRespawned = true
     this.respawnFlash = 1.2
+    this.resetCooldown = 1.2
+    this.resetHold = 0.45
+    return true
   }
 
   update(dt, input) {
@@ -580,28 +678,34 @@ export class Vehicle {
 
     this.idx = track.nearestIndex(this.pos, this.idx)
     this.lateral = track.lateral(this.pos, this.idx)
-    const roadEdge = track.halfWidth + 0.65
-    this.offroad = Math.abs(this.lateral) > track.halfWidth - 0.3
+    const absLat = Math.abs(this.lateral)
+    const roadEdge = track.halfWidth + CURB_WIDTH
+    this.surface = classifySurface(absLat, track.halfWidth, { airborne: this.airborne, fallingOut: this.fallingOut })
+    this.onCurb = this.surface === 'curb'
+    this.offroad = this.surface === 'offroad' || this.surface === 'shoulder'
+    this.activeZone = !this.fallingOut && !this.airborne ? sampleSurfaceZone(track.surfaceZones, this.idx, this.lateral, track.N) : null
     this.justCrossed = 0
+    this.cutDetected = false
     this.justRespawned = false
     this.driftJustBoosted = false
     if (this.respawnFlash > 0) this.respawnFlash = Math.max(0, this.respawnFlash - dt)
+    if (this.resetCooldown > 0) this.resetCooldown = Math.max(0, this.resetCooldown - dt)
+    if (this.resetHold > 0) this.resetHold = Math.max(0, this.resetHold - dt)
 
-    const N = track.N
     if (!this.finished && !this.fallingOut) {
-      if (this.prevIdx > N * 0.82 && this.idx < N * 0.18) {
-        if (this.awaitingStart) {
-          this.awaitingStart = false
-        } else {
-          this.lap++
-          this.justCrossed = 1
-          if (this.lap > this.totalLaps) {
-            this.finished = true
-          }
-        }
-      } else if (this.prevIdx < N * 0.18 && this.idx > N * 0.82) {
-        this.lap--
-        this.justCrossed = -1
+      const lapRes = stepLapState(this.lapState, this.prevIdx, this.idx, this.totalLaps)
+      this.lap = Math.max(1, this.lapState.lap)
+      this.awaitingStart = this.lapState.awaitingStart
+      this.justCrossed = lapRes.justCrossed
+      if (lapRes.finished) {
+        this.finished = true
+      }
+      if (lapRes.cutDetected) {
+        this.cutDetected = true
+        this.resetToTrack({ force: true })
+        this.lastThrottle = 0
+        this.lastBrake = 0
+        return
       }
     }
     this.prevIdx = this.idx
@@ -609,14 +713,40 @@ export class Vehicle {
     if (this.boost > 0) this.boost = Math.max(0, this.boost - dt)
     if (this.shieldTimer > 0) this.shieldTimer = Math.max(0, this.shieldTimer - dt)
 
-    const boosting = this.boost > 0
-    let maxSpeed = this.stats.maxSpeed * (boosting ? 1.32 * this.boostPower : 1)
-    if (this.offroad && !this.fallingOut) maxSpeed *= 0.68
+    const effectiveThrottle = this.resetHold > 0 ? 0 : throttle
+    const boosting = this.boost > 0 && this.resetHold <= 0
+    const baseCond = this.condition || BASE_CONDITION
+    const z = this.activeZone
+    const cond = z
+      ? {
+          grip: baseCond.grip * z.grip,
+          brake: baseCond.brake * z.brake,
+          speed: baseCond.speed * z.speed,
+          accel: baseCond.accel * z.accel,
+          driftCharge: baseCond.driftCharge * z.driftCharge,
+          slideDamp: baseCond.slideDamp * z.slideDamp,
+        }
+      : baseCond
+    const draftMul = 1 + this.draft * 0.12
+    const draftAccelMul = 1 + this.draft * 0.18
+    const drv = this.driverBonus || { driftChargeMul: 1, boostDurationMul: 1, brakeMul: 1, offroadGripMul: 1, launchWindowBonus: 0 }
+    const speedFactor = this.fallingOut ? 1 : surfaceSpeedFactor(this.surface)
+    const baseGrip = surfaceGripFactor(this.surface)
+    const gripMul = (this.offroad ? Math.min(1, baseGrip * drv.offroadGripMul) : baseGrip) * cond.grip
+    const coastDrag = surfaceDragFactor(this.surface)
+    let maxSpeed = this.stats.maxSpeed * (boosting ? 1.32 * this.boostPower : 1) * draftMul * speedFactor * cond.speed
 
-    if (this.fallingOut) {
+    if (this.resetHold > 0) {
+      this.speed = 0
+      this.slip = 0
+      this.drifting = false
+      this.driftCharge = 0
+      this.driftTier = 0
+    } else if (this.fallingOut) {
       // Falling off an elevated track edge — minimal air control until hitting below & respawning
       this.drifting = false
       this.driftCharge = 0
+      this.driftTier = 0
       this.speed *= Math.max(0, 1 - 0.4 * dt)
       this.slip *= Math.max(0, 1 - 1.5 * dt)
     } else if (this.spin > 0) {
@@ -625,55 +755,69 @@ export class Vehicle {
       this.slip *= Math.max(0, 1 - 4.5 * dt)
       this.drifting = false
       this.driftCharge = 0
+      this.driftTier = 0
     } else {
-      if (throttle > 0) {
-        const speedRatio = clamp(Math.abs(this.speed) / this.stats.maxSpeed, 0, 1)
+      if (effectiveThrottle > 0) {
+        const speedRatio = clamp(Math.abs(this.speed) / Math.max(1, this.stats.maxSpeed * cond.speed), 0, 1)
         const launch = 1.35 - speedRatio * 0.45
-        const gripMul = this.offroad ? 0.68 : 1
-        this.speed += this.stats.accel * throttle * dt * launch * (boosting ? 1.85 : 1) * gripMul
+        this.speed += this.stats.accel * cond.accel * effectiveThrottle * dt * launch * (boosting ? 1.85 : 1) * gripMul * draftAccelMul
       }
       if (brake > 0) {
-        if (this.speed > 0.3) this.speed -= this.stats.brake * 28 * brake * dt
-        else this.speed = Math.max(-9, this.speed - 10 * dt * brake)
+        if (this.speed > 0.3) this.speed -= this.stats.brake * drv.brakeMul * cond.brake * 28 * brake * dt
+        else this.speed = Math.max(-9, this.speed - 10 * dt * brake * cond.brake * drv.brakeMul)
       }
-      if (throttle === 0 && brake === 0) this.speed *= Math.max(0, 1 - (this.offroad ? 1.25 : 0.72) * dt)
+      if (effectiveThrottle === 0 && brake === 0) this.speed *= Math.max(0, 1 - coastDrag * dt)
       if (this.speed > maxSpeed) this.speed = lerp(this.speed, maxSpeed, clamp(dt * 3.6, 0, 1))
       this.speed = Math.max(this.speed, -9)
     }
+    if (!this.finished && this.speed > 4) {
+      this.avgSpeed = lerp(this.avgSpeed, this.speed, clamp(dt * 0.25, 0, 1))
+    }
 
-    // Crisp, speed-sensitive arcade steering with proper reverse sign
+    // Crisp, progressive speed-sensitive arcade steering with proper reverse sign
     const speedAbs = Math.abs(this.speed)
-    const speedNorm = clamp(speedAbs / Math.max(1, this.stats.maxSpeed), 0, 1.2)
-    const lowSpeedGrip = clamp(speedAbs / 4.0, 0, 1)
-    const highSpeedPoise = lerp(1.08, 0.74, clamp(speedNorm, 0, 1))
-    const steerRate = Math.abs(steerInput) > Math.abs(this.steer) ? 20 : 26
-    this.steer = lerp(this.steer, steerInput, 1 - Math.exp(-dt * steerRate))
+    const speedNorm = clamp(speedAbs / Math.max(1, this.stats.maxSpeed * cond.speed), 0, 1.2)
+    const lowSpeedGrip = clamp(speedAbs / 3.0, 0, 1)
+    const highSpeedPoise = lerp(1.12, 0.78, clamp(speedNorm, 0, 1))
+    const curvedInput = Math.sign(steerInput) * Math.pow(Math.abs(steerInput), 1.08)
+    const steerRate = Math.abs(curvedInput) > Math.abs(this.steer) ? 22 : 28
+    this.steer = lerp(this.steer, curvedInput, 1 - Math.exp(-dt * steerRate))
     const dirSign = this.speed >= -0.2 ? 1 : -1
-    const turn = this.steer * this.stats.handling * 1.95 * lowSpeedGrip * highSpeedPoise * dirSign
+    const curbGrip = this.onCurb ? 1.04 : 1
+    const turn = this.steer * this.stats.handling * cond.grip * 2.02 * lowSpeedGrip * highSpeedPoise * curbGrip * dirSign
     if (!this.fallingOut) {
       this.heading += turn * dt
     }
 
-    // Controlled drift with mini-turbo charge & release boost
+    // Controlled drift with 3-tier mini-turbo charge (Blue / Orange / Purple).
+    // Charge requires genuine steering & slip so straight-line Shift-holding cannot farm boosts.
     const wasDrifting = this.drifting
     this.drifting = drift && speedAbs > 10 && !this.fallingOut && !this.airborne && this.spin <= 0
     if (this.drifting) {
-      const steerMag = Math.abs(this.steer)
-      this.driftCharge = Math.min(2.0, this.driftCharge + dt * (0.4 + steerMag * 0.9))
-      this.slip += this.steer * speedAbs * 1.05 * dt
-      this.heading += this.steer * this.stats.handling * 0.52 * dirSign * dt
-      this.speed *= Math.max(0, 1 - 0.16 * dt)
+      const curveAhead = Math.max(track.curvatureAt(this.idx + 4), track.curvatureAt(this.idx + 12) * 0.85)
+      const chargeGain = driftChargeRate(this.steer, this.slip, curveAhead, speedAbs) * cond.driftCharge * drv.driftChargeMul
+      if (chargeGain > 0) {
+        this.driftCharge = Math.min(2.0, this.driftCharge + dt * chargeGain)
+      } else {
+        this.driftCharge = Math.max(0, this.driftCharge - dt * 0.35)
+      }
+      this.driftTier = this.driftCharge >= 1.5 ? 3 : this.driftCharge >= 0.95 ? 2 : this.driftCharge >= 0.45 ? 1 : 0
+      this.slip += this.steer * speedAbs * 0.98 * dt
+      this.heading += this.steer * this.stats.handling * cond.grip * 0.56 * dirSign * dt
+      this.speed *= Math.max(0, 1 - 0.1 * dt)
     } else {
-      if (wasDrifting && this.driftCharge >= 0.75 && this.spin <= 0 && !this.fallingOut) {
-        const miniDur = this.driftCharge >= 1.45 ? 1.2 : 0.75
+      if (wasDrifting && this.driftCharge >= 0.45 && this.spin <= 0 && !this.fallingOut) {
+        const miniDur = (this.driftCharge >= 1.5 ? 1.65 : this.driftCharge >= 0.95 ? 1.15 : 0.7) * drv.boostDurationMul
         this.boost = Math.max(this.boost, miniDur)
         this.driftJustBoosted = true
       }
       this.driftCharge = 0
+      this.driftTier = 0
     }
-    const slipDamp = this.drifting ? 2.8 : 7.0
+    const counterSteer = Math.sign(this.steer) !== 0 && Math.sign(this.steer) !== Math.sign(this.slip)
+    const slipDamp = (this.drifting ? (counterSteer ? 5.2 : 3.1) : 8.5) * cond.slideDamp
     this.slip *= Math.exp(-slipDamp * dt)
-    this.slip = clamp(this.slip, -6.5, 6.5)
+    this.slip = clamp(this.slip, -6.0, 6.0)
 
     // Move horizontally
     const sh = Math.sin(this.heading)
@@ -716,7 +860,7 @@ export class Vehicle {
         this.vy -= 30 * dt
         this.pos.y += this.vy * dt
         if (this.pos.y <= groundY - 0.15 || Math.abs(lat) > track.halfWidth + 10) {
-          this.resetToTrack()
+          this.resetToTrack({ force: true })
         }
       } else {
         // Flat track shoulder: step smoothly down onto actual terrain (no floating shelf!)
@@ -754,6 +898,7 @@ export class Vehicle {
   }
 
   syncVisual(dt, time) {
+    if (!this.parts || !this.mesh) return
     const p = this.parts
     this.mesh.position.copy(this.pos)
     if (this.spin > 0) this.spinVisual += dt * 14
@@ -769,8 +914,11 @@ export class Vehicle {
     const bob = this.airborne ? 0 : Math.sin(time * 13 + this.bobSeed) * 0.02 * speedRatio
     const fallPitch = this.fallingOut ? clamp(-this.vy * 0.035, 0, 0.55) : 0
     p.body.position.y = bob
-    p.body.rotation.x = lerp(p.body.rotation.x, fallPitch - (this.lastThrottle || 0) * 0.022 + (this.lastBrake || 0) * 0.03, 0.16)
-    p.body.rotation.z = lerp(p.body.rotation.z, -this.steer * speedRatio * 0.09 - this.slip * 0.012, 0.14)
+    // dt-based exponential smoothing so suspension pitch/roll is frame-rate independent
+    const pitchAlpha = 1 - Math.exp(-dt * 10.5)
+    const rollAlpha = 1 - Math.exp(-dt * 9.0)
+    p.body.rotation.x = lerp(p.body.rotation.x, fallPitch - (this.lastThrottle || 0) * 0.022 + (this.lastBrake || 0) * 0.03, pitchAlpha)
+    p.body.rotation.z = lerp(p.body.rotation.z, -this.steer * speedRatio * 0.09 - this.slip * 0.012, rollAlpha)
 
     // Brief respawn blink feedback
     if (this.respawnFlash > 0) {

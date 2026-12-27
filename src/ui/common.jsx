@@ -1,12 +1,13 @@
 import React from 'react'
+import { loadRecords, saveRecord, clearAllRecords } from '../game/records.js'
 
 export const hex = (n) => '#' + n.toString(16).padStart(6, '0')
 
 export function StatBars({ stats, compact = false, showValues = false }) {
-  const speedPct = Math.round(Math.min(100, (stats.maxSpeed / 45) * 100))
-  const accelPct = Math.round(Math.min(100, (stats.accel / 12) * 100))
-  const gripPct = Math.round(Math.min(100, (stats.handling / 1.25) * 100))
-  const brakePct = Math.round(Math.min(100, (stats.brake / 1.25) * 100))
+  const speedPct = Math.round(Math.min(100, (stats.maxSpeed / 60) * 100))
+  const accelPct = Math.round(Math.min(100, (stats.accel / 15.5) * 100))
+  const gripPct = Math.round(Math.min(100, (stats.handling / 1.3) * 100))
+  const brakePct = Math.round(Math.min(100, (stats.brake / 1.4) * 100))
   const rows = [
     ['Speed', speedPct],
     ['Accel', accelPct],
@@ -110,19 +111,13 @@ export function Panel({ title, kicker, children, onBack, wide = false }) {
 }
 
 export function loadBests() {
-  try {
-    return JSON.parse(localStorage.getItem('tiderush.times.v2') || '{}')
-  } catch {
-    return {}
-  }
+  return loadRecords()
 }
 
 export function saveTime(trackId, entry) {
-  const all = loadBests()
-  const list = all[trackId] || []
-  list.push(entry)
-  list.sort((a, b) => a.time - b.time)
-  all[trackId] = list.slice(0, 8)
-  localStorage.setItem('tiderush.times.v2', JSON.stringify(all))
-  return all
+  return saveRecord({ ...entry, trackId })
+}
+
+export function clearBests() {
+  return clearAllRecords()
 }

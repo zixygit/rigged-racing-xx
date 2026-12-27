@@ -2,6 +2,7 @@ import * as THREE from 'three'
 import { mergeGeometries } from 'three/examples/jsm/utils/BufferGeometryUtils.js'
 import { mulberry32, clamp } from './utils.js'
 import * as TEX from './textures.js'
+import { loadPBRSet } from './assets.js'
 
 const Y = new THREE.Vector3(0, 1, 0)
 const _col = new THREE.Color()
@@ -265,6 +266,16 @@ export class Nature {
       normalScale: new THREE.Vector2(0.7, 0.7),
       roughness: 0.94,
       metalness: 0,
+    })
+    loadPBRSet('bark', [1, 2]).then((set) => {
+      if (!set || this.track.disposed) return
+      if (set.map) barkMat.map = set.map
+      if (set.normalMap) {
+        barkMat.normalMap = set.normalMap
+        barkMat.normalScale.set(1.0, 1.0)
+      }
+      if (set.roughnessMap) barkMat.roughnessMap = set.roughnessMap
+      barkMat.needsUpdate = true
     })
 
     const broadTex = TEX.leafAtlas('broad')
@@ -714,6 +725,16 @@ export class Nature {
       normalScale: new THREE.Vector2(0.8, 0.8),
       roughness: 0.95,
       metalness: 0,
+    })
+    loadPBRSet('rock', [2, 2]).then((set) => {
+      if (!set || this.track.disposed) return
+      if (set.map) rockMat.map = set.map
+      if (set.normalMap) {
+        rockMat.normalMap = set.normalMap
+        rockMat.normalScale.set(1.05, 1.05)
+      }
+      if (set.roughnessMap) rockMat.roughnessMap = set.roughnessMap
+      rockMat.needsUpdate = true
     })
     const rocks = []
     for (const p of this.scatter(Math.round(70 * this.density), { minR: 12, maxR: 420, margin: 4 })) {

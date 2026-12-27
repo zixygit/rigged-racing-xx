@@ -1,57 +1,71 @@
-TIDE RUSH - ISLAND KART
-=======================
+TIDE RUSH — ISLAND KART
+========================
 
-This folder holds all files of the project.
+Active web racing game built with React 18, Three.js, and Vite (source in ./src/, static assets in ./public/).
 
-HOW TO PLAY (no setup needed)
------------------------------
-1. Open the folder "TideRush".
-2. Double-click "start.cmd".
-   A local web server starts and your browser opens the game.
-3. Keep the black window open while you play.
+NOTE: Legacy/prototype folders (TideRush/, TideRush.zip, godot/, tools/) are NOT the active web release target.
 
-QUICK PLAY (no server)
-----------------------
-Open "TideRush/index.html" in a browser.
-Some browsers block files loaded from disk, so start.cmd is better.
+SETUP & COMMANDS
+----------------
+From the project root:
+  npm install       Install dependencies
+  npm run dev       Start local dev server (default http://127.0.0.1:5173/)
+  npm test          Run Vitest unit & deterministic simulation test suite
+  npm run build     Build production bundle into ./dist/
+  npm run preview   Preview the production build locally
 
-FOLDERS
--------
-TideRush/       Ready-to-play build. Use this to play.
-TideRush.zip    The same build as a zip file.
-dist/           Build output of the source code.
-src/            All game source code (React + Three.js).
-public/         Static files: HDR environment, icons.
-node_modules/   Installed dependencies. Needed to build or run the dev version.
-index.html      Entry page for the dev version.
-package.json    Project name, scripts and dependencies.
+PowerShell note: If npm.ps1 is blocked by execution policy, use npm.cmd (e.g. npm.cmd run build, npm.cmd test).
 
-DEVELOPMENT VERSION
--------------------
-1. Open a terminal in this folder.
-2. Run: npm run dev
-3. Open http://127.0.0.1:5173/ in your browser.
+CONTROLS (DEFAULT — ALL REMAPPABLE IN SETTINGS > CONTROLS)
+----------------------------------------------------------
+Keyboard:
+  Accelerate:       W / Up Arrow
+  Brake / Reverse:  S / Down Arrow
+  Steer Left/Right: A / D or Left / Right Arrow
+  Drift:            Shift / X
+  Use Item:         Space
+  Reset Car:        R
+  Pause / Resume:   Escape (reserved, not bindable)
 
-TO BUILD AGAIN
---------------
-Run: npm run build
-The new files go into "dist".
+Gamepad:
+  Steer:            Left Stick
+  Accelerate:       RT / A
+  Brake / Reverse:  LT / B
+  Drift:            LB / RB
+  Use Item:         X
+  Reset Car:        Y
+  Pause / Resume:   Menu / Start button (reserved)
 
-SCREENSHOTS
------------
-shot-road.png, shot-road2.png, shot-night.png show the game scenes.
+Touch (on-screen):
+  GAS, BRAKE, Left/Right Arrows, DRIFT, ITEM, RESET (optional toggle in Settings > Controls).
 
-CONTROLS
---------
-Drive:     W A S D or arrow keys, or a gamepad
-Nitro:     Space
-Pause:     Escape
-Touch:     On-screen buttons on phones and tablets
+FEATURES & MODES
+----------------
+- Standard Race (1, 3, or 5 laps; 5 AI difficulty tiers: Rookie, Pro, Expert, Legend, Extreme).
+- Time Trial with a translucent personal-best ghost (30 Hz sim-time interpolation, zero AI/items).
+- Daily Challenge seeded deterministically from the current UTC date (local only — no online leaderboard).
+- Cup Championships (4 cups x 3 rounds) with stable seeded AI rosters, points (10/7/5/3/2/1), tie-breaks, medals, and cosmetic paint unlocks.
+- 6 original fictional vehicle classes (S/A/B/C tiers) and 10 selectable drivers with modest, symmetric perks.
+- 7 tracks with data-driven gameplay identities (tide-wash strips, leaf litter, sand pockets, black ice, telegraphed ash vents, rolling logs, boost lines, braking boards).
+- Weather & surface handling conditions (Clear, Rain, Storm) affecting player & AI equally. Time of day and wind are visual-only.
+- Onboarding Rookie Run tutorial (skippable, replayable) and optional driving assists (Steering, Brake, Auto-Throttle, visual-only Racing Line). Auto-throttle never charges countdown launch boost.
+- Camera presets: Chase, Far, and Bumper (all share FOV/lag/apex look-ahead/rumble).
+- Drivetrain audio: 5-6 gear RPM model crossfading real CC0 WAV loops with automatic Web Audio synth fallback.
+- Accessibility: colorblind palettes (protanopia/deuteranopia/tritanopia), high contrast, UI scale (100%/115%/130%), reduced motion (Auto/On/Off), ARIA tabs/dialogs, screen-reader live updates.
+- Adaptive quality (Auto/Low/Medium/High/Ultra) and decoupled FPS cap (Display/30/60/90/120). Optional ?perf=1 diagnostic overlay.
 
-GRAPHICS SETTINGS
------------------
-In the game, open Settings > Graphics to change:
-- Quality: Low, Medium, High, Ultra
-- Time of day: Auto, Day, Sunset, Night
-- Weather: Clear, Rain, Storm
-- Wind strength
+RECORDS & LOCAL STORAGE
+-----------------------
+All progress, settings, ghosts, records, daily bests, and cups are stored locally in browser localStorage (no server, accounts, or online multiplayer).
+Race records (tiderush.times.v3) separate Track + Laps + Difficulty + Car Class + Weather + Assisted state.
+Time Trial records (tiderush.tt.v1) and ghosts (tiderush.ghost.v1.*) are stored separately from Race records.
+
+CREDITS & RELEASE CHECKLIST
+---------------------------
+Libraries: React, Three.js, Vite, Vitest, Vanta.js (Halo backdrop).
+Textures & HDRIs: Poly Haven (CC0 1K PBR sets & HDRIs).
+Car Engine Audio: "Racing car engine sound loops" by domasx2 (OpenGameArt, CC0).
+
+Release Checklist:
+- Before public distribution, verify licensing and attribution for all 3D vehicle models, textures, fonts, audio loops, and third-party packages.
+- Vehicle display names have been replaced with fictional brands; internal model IDs/asset paths remain unchanged for compatibility.
