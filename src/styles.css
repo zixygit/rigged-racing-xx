@@ -26,7 +26,10 @@ body,
   padding: 0;
   width: 100%;
   height: 100%;
+  height: 100dvh;
   overflow: hidden;
+  overscroll-behavior: none;
+  -webkit-tap-highlight-color: transparent;
   background: #0b1c2c;
   font-family: var(--body-font);
   color: var(--cream);
@@ -39,13 +42,18 @@ button {
   cursor: pointer;
   border: none;
   background: none;
+  touch-action: manipulation;
 }
 
 .app {
   position: fixed;
   inset: 0;
+  height: 100dvh;
   overflow: hidden;
   user-select: none;
+  -webkit-user-select: none;
+  -webkit-touch-callout: none;
+  touch-action: manipulation;
 }
 
 .sceneCanvas {
@@ -55,6 +63,7 @@ button {
   height: 100%;
   display: block;
   z-index: 0;
+  touch-action: none;
 }
 
 .sceneScrim {
@@ -1108,12 +1117,12 @@ button {
 }
 .hudTop {
   position: absolute;
-  top: 20px;
-  left: 22px;
-  right: 22px;
+  top: max(14px, env(safe-area-inset-top));
+  left: max(14px, env(safe-area-inset-left));
+  right: max(14px, env(safe-area-inset-right));
   display: flex;
   align-items: flex-start;
-  gap: 12px;
+  gap: 10px;
 }
 .lapBox,
 .posBox {
@@ -1248,13 +1257,37 @@ button {
 
 .hudBottom {
   position: absolute;
-  left: 22px;
-  right: 22px;
-  bottom: 22px;
+  left: max(16px, env(safe-area-inset-left));
+  right: max(16px, env(safe-area-inset-right));
+  bottom: max(16px, env(safe-area-inset-bottom));
   display: flex;
   justify-content: space-between;
   align-items: flex-end;
-  gap: 16px;
+  gap: 14px;
+}
+.app.touchActive .hudBottom {
+  bottom: calc(154px + env(safe-area-inset-bottom));
+}
+.app.touchActive .speedo {
+  min-width: 132px;
+  padding: 8px 12px;
+  border-radius: 16px;
+}
+.app.touchActive .speedVal {
+  font-size: 28px;
+  min-width: 50px;
+}
+.app.touchActive .itemSlot {
+  padding: 6px 10px;
+  border-radius: 16px;
+}
+.app.touchActive .itemIcon {
+  width: 36px;
+  height: 36px;
+  font-size: 20px;
+}
+.app.touchActive .itemText span {
+  display: none;
 }
 .speedo {
   padding: 14px 22px 12px;
@@ -2555,84 +2588,292 @@ html[data-reduced-motion="true"] *::after {
 }
 
 /* ============ TOUCH CONTROLS ============ */
+.rotateHint {
+  position: absolute;
+  top: max(10px, env(safe-area-inset-top));
+  left: 50%;
+  transform: translateX(-50%);
+  z-index: 9;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 6px 12px;
+  border-radius: 999px;
+  background: rgba(8, 24, 38, 0.88);
+  border: 1px solid rgba(255, 209, 102, 0.45);
+  font-size: 12px;
+  font-weight: 800;
+  color: var(--sun);
+  white-space: nowrap;
+  box-shadow: 0 8px 20px rgba(0, 0, 0, 0.35);
+}
+.rotateHint button {
+  width: 24px;
+  height: 24px;
+  border-radius: 50%;
+  background: rgba(255, 255, 255, 0.14);
+  font-size: 11px;
+  display: grid;
+  place-items: center;
+}
 .touchLayer {
   position: absolute;
   inset: 0;
   z-index: 5;
   pointer-events: none;
   font-family: var(--title-font);
+  touch-action: none;
 }
 .touchGroup {
   position: absolute;
-  bottom: 20px;
+  bottom: max(14px, env(safe-area-inset-bottom));
   display: flex;
-  gap: 12px;
+  gap: 10px;
   align-items: flex-end;
 }
 .touchSteer {
-  left: 18px;
+  left: max(12px, env(safe-area-inset-left));
+  pointer-events: auto;
+  touch-action: none;
+  padding: 4px;
+  border-radius: 28px;
 }
 .touchPedals {
-  right: 18px;
+  right: max(12px, env(safe-area-inset-right));
+  flex-direction: column;
+  align-items: flex-end;
+  gap: 8px;
+}
+.touchActionRow,
+.touchPedalRow {
+  display: flex;
+  gap: 8px;
+  align-items: flex-end;
 }
 .layout-left .touchSteer {
-  left: 18px;
-  bottom: 108px;
+  left: max(12px, env(safe-area-inset-left));
+  bottom: calc(158px + env(safe-area-inset-bottom));
 }
 .layout-left .touchPedals {
-  left: 18px;
+  left: max(12px, env(safe-area-inset-left));
   right: auto;
+  align-items: flex-start;
 }
 .layout-right .touchSteer {
-  right: 18px;
+  right: max(12px, env(safe-area-inset-right));
   left: auto;
-  bottom: 108px;
+  bottom: calc(158px + env(safe-area-inset-bottom));
 }
 .layout-right .touchPedals {
-  right: 18px;
+  right: max(12px, env(safe-area-inset-right));
 }
 .touchBtn {
   pointer-events: auto;
   touch-action: none;
   user-select: none;
   -webkit-user-select: none;
-  width: calc(80px * var(--ts));
-  height: calc(80px * var(--ts));
-  border-radius: calc(26px * var(--ts));
+  display: grid;
+  place-items: center;
+  width: calc(74px * var(--ts));
+  height: calc(74px * var(--ts));
+  border-radius: calc(24px * var(--ts));
   font-family: var(--title-font);
-  font-size: calc(22px * var(--ts));
+  font-size: calc(18px * var(--ts));
   color: var(--cream);
   background: rgba(8, 16, 26, 0.72);
-  border: 2px solid rgba(255, 255, 255, 0.28);
-  box-shadow: 0 8px 20px rgba(0, 0, 0, 0.3);
+  border: 2px solid rgba(255, 255, 255, 0.3);
+  box-shadow: 0 8px 20px rgba(0, 0, 0, 0.32);
   opacity: var(--to);
-  transition: transform 0.1s ease, background 0.1s ease;
+  transition: transform 0.08s ease, background 0.08s ease, border-color 0.08s ease;
 }
-.touchBtn:active {
-  transform: scale(0.94);
-  background: rgba(255, 255, 255, 0.3);
+.touchBtn.steerBtn {
+  pointer-events: none;
+}
+.touchBtn:active,
+.touchBtn.held {
+  transform: scale(0.92);
+  background: rgba(255, 255, 255, 0.34);
+  border-color: #ffffff;
 }
 .touchBtn.small {
-  width: calc(64px * var(--ts));
-  height: calc(64px * var(--ts));
-  font-size: calc(12px * var(--ts));
-  border-radius: 18px;
+  width: calc(58px * var(--ts));
+  height: calc(46px * var(--ts));
+  font-size: calc(11px * var(--ts));
+  border-radius: 14px;
 }
 .touchBtn.gas {
-  background: rgba(46, 196, 160, 0.55);
-  border-color: rgba(160, 255, 226, 0.6);
+  background: rgba(46, 196, 160, 0.62);
+  border-color: rgba(160, 255, 226, 0.72);
 }
 .touchBtn.brake {
-  background: rgba(226, 88, 96, 0.5);
-  border-color: rgba(255, 170, 170, 0.55);
+  background: rgba(226, 88, 96, 0.56);
+  border-color: rgba(255, 170, 170, 0.65);
+}
+.touchBtn.drift.held {
+  background: rgba(58, 216, 255, 0.72);
+  border-color: #e6fbff;
 }
 .touchBtn.item.ready {
-  background: rgba(255, 196, 64, 0.7);
+  background: rgba(255, 196, 64, 0.8);
   border-color: #fff0b0;
   color: #2a1400;
 }
 @media (pointer: coarse) {
   .touchBtn {
-    opacity: max(var(--to), 0.55);
+    opacity: max(var(--to), 0.62);
+  }
+}
+
+/* ============ MOBILE PORTRAIT & LANDSCAPE ============ */
+@media (max-width: 520px) {
+  .hudTop {
+    gap: 6px;
+  }
+  .lapBox,
+  .posBox {
+    padding: 6px 10px;
+    gap: 5px;
+    border-radius: 14px;
+  }
+  .lapBox strong,
+  .posBox strong {
+    font-size: 18px;
+  }
+  .hudLabel {
+    font-size: 9px;
+    letter-spacing: 1px;
+  }
+  .minimap {
+    width: 78px;
+    height: 78px;
+  }
+  .miniWrap {
+    padding: 4px;
+    border-radius: 14px;
+  }
+  .miniTrack,
+  .conditionPill {
+    font-size: 8px;
+  }
+  .raceClock {
+    font-size: 14px;
+    padding: 5px 9px;
+  }
+  .pauseBtn {
+    width: 44px;
+    height: 44px;
+  }
+  .touchBtn {
+    width: calc(68px * var(--ts));
+    height: calc(68px * var(--ts));
+    font-size: calc(15px * var(--ts));
+  }
+  .touchBtn.small {
+    width: calc(54px * var(--ts));
+    height: calc(44px * var(--ts));
+    font-size: calc(10px * var(--ts));
+  }
+  .app.touchActive .hudBottom {
+    bottom: calc(144px + env(safe-area-inset-bottom));
+  }
+}
+
+@media (max-height: 520px) {
+  .menuRoot {
+    padding: max(8px, env(safe-area-inset-top)) max(14px, env(safe-area-inset-right)) max(8px, env(safe-area-inset-bottom)) max(14px, env(safe-area-inset-left));
+  }
+  .menuMain {
+    gap: 10px;
+  }
+  .navGrid {
+    gap: 6px;
+  }
+  .navBtn {
+    padding: 8px 6px;
+    font-size: 10px;
+  }
+  .playBtn {
+    padding: 12px 24px;
+    font-size: 18px;
+    min-width: 190px;
+  }
+  .menuBottom {
+    display: none;
+  }
+  .panel {
+    max-height: calc(100dvh - 16px);
+  }
+  .panelHead {
+    padding: 10px 14px 8px;
+  }
+  .panelBody {
+    padding: 10px 14px 14px;
+  }
+  .hudTop {
+    top: max(8px, env(safe-area-inset-top));
+    gap: 8px;
+  }
+  .lapBox,
+  .posBox {
+    padding: 5px 10px;
+    border-radius: 14px;
+  }
+  .lapBox strong,
+  .posBox strong {
+    font-size: 20px;
+  }
+  .minimap {
+    width: 76px;
+    height: 76px;
+  }
+  .miniWrap {
+    padding: 4px;
+    border-radius: 14px;
+  }
+  .bestLap {
+    display: none;
+  }
+  .raceClock {
+    font-size: 15px;
+    padding: 5px 10px;
+  }
+  .pauseBtn {
+    width: 44px;
+    height: 44px;
+  }
+  .countNum {
+    font-size: clamp(72px, 18vh, 130px);
+  }
+  .countHint {
+    font-size: 13px;
+    letter-spacing: 2px;
+  }
+  .touchBtn {
+    width: calc(64px * var(--ts));
+    height: calc(64px * var(--ts));
+    font-size: calc(15px * var(--ts));
+  }
+  .touchBtn.small {
+    width: calc(56px * var(--ts));
+    height: calc(40px * var(--ts));
+    font-size: calc(10px * var(--ts));
+  }
+  .app.touchActive .hudBottom {
+    left: 50%;
+    right: auto;
+    transform: translateX(-50%);
+    bottom: max(10px, env(safe-area-inset-bottom));
+    gap: 10px;
+  }
+  .app.touchActive .speedo {
+    min-width: 120px;
+    padding: 6px 10px;
+  }
+  .app.touchActive .speedVal {
+    font-size: 24px;
+    min-width: 42px;
+  }
+  .app.touchActive .itemSlot {
+    padding: 5px 8px;
   }
 }

@@ -17,6 +17,7 @@ import { normalizeSettings, QUALITY_PRESETS } from './settings.js'
 import { surfaceRumble } from './surface.js'
 import { RaceSim, FIXED_DT, MAX_SUBSTEPS } from './raceSim.js'
 import { effectiveMotionFx, readPrefersReducedMotion } from './accessibility.js'
+import { getDefaultDevice } from './mobile.js'
 import {
   detectHardwareSignals,
   resolveEffectiveQuality,
@@ -46,7 +47,17 @@ export class Game {
     this.onLoading = onLoading || (() => {})
     this.onContextState = onContextState || (() => {})
     this.audio = new AudioEngine()
-    this.device = 'keyboard'
+    this.device = getDefaultDevice(
+      typeof window !== 'undefined'
+        ? {
+            coarsePointer: !!window.matchMedia?.('(pointer: coarse)')?.matches,
+            hoverNone: !!window.matchMedia?.('(hover: none)')?.matches,
+            userAgent: navigator.userAgent || '',
+            platform: navigator.platform || '',
+            maxTouchPoints: navigator.maxTouchPoints || 0,
+          }
+        : {}
+    )
     this.capturingBinding = false
     this.padPauseHeld = false
     this.surfaceHapticLimiter = createHapticLimiter(160)
@@ -126,6 +137,8 @@ export class Game {
 
     this.onResize = () => this.resize()
     window.addEventListener('resize', this.onResize)
+    window.addEventListener('orientationchange', this.onResize)
+    window.visualViewport?.addEventListener('resize', this.onResize)
 
     const isInteractiveTarget = (el) => {
       if (!el || typeof el.closest !== 'function') return false
@@ -211,8 +224,9 @@ export class Game {
   }
 
   resize() {
-    const w = window.innerWidth
-    const h = window.innerHeight
+    const vv = window.visualViewport
+    const w = Math.max(1, Math.round(vv?.width || window.innerWidth))
+    const h = Math.max(1, Math.round(vv?.height || window.innerHeight))
     this.renderer.setSize(w, h)
     this.camera.aspect = w / Math.max(1, h)
     this.camera.updateProjectionMatrix()
@@ -235,6 +249,11 @@ export class Game {
     this.setVolumes(this.settings)
   }
 
+  syncSkyGamma() {
+    const u = this.world?.sky?.material?.uniforms?.encodeGamma
+    if (u) u.value = this.composer ? 0 : 1
+  }
+
   disposeComposer() {
     if (!this.composer) return
     try {
@@ -248,6 +267,7 @@ export class Game {
     this.bloomPass = null
     this.outputPass = null
     this.composerSamples = 0
+    this.syncSkyGamma()
   }
 
   ensureComposer(effectiveId, q, bloomEnabled) {
@@ -259,6 +279,7 @@ export class Game {
     if (this.composer && this.composerSamples === desiredSamples) {
       if (this.renderPass) this.renderPass.scene = this.scene
       if (this.bloomPass) this.bloomPass.enabled = true
+      this.syncSkyGamma()
       return
     }
     this.disposeComposer()
@@ -277,6 +298,7 @@ export class Game {
         this.composer.renderTarget2.samples = desiredSamples
       }
       this.composerSamples = desiredSamples
+      this.syncSkyGamma()
     } catch {
       this.disposeComposer()
     }
@@ -343,7 +365,8 @@ export class Game {
       if (q.env && this.envTexture) {
         this.world.scene.environmentIntensity = this.world.theme.prop === 'dead' ? 0.5 : 0.34
       } else if (q.env && !this.envTexture) {
-        const key = this.world.theme.prop === 'dead' ? 'sunset' : 'day'
+        const tod = s.timeOfDay
+        const key = this.world.theme.prop === 'dead' || tod === 'sunset' || tod === 'dawn' ? 'sunset' : 'day'
         loadEnvMap(ENV_MAPS[key]).then((tex) => {
           if (!tex || !this.world) return
           this.envTexture = tex
@@ -522,7 +545,9 @@ export class Game {
   }
 
   setTouchInput(patch) {
-    this.setDevice('touch')
+    if (patch && (patch.throttle > 0 || patch.brake > 0 || patch.steer !== 0 || patch.drift)) {
+      this.setDevice('touch')
+    }
     this.touch = { ...this.touch, ...patch }
   }
 
@@ -558,8 +583,8 @@ export class Game {
     sun.shadow.camera.bottom = -d
     sun.shadow.camera.near = 1
     sun.shadow.camera.far = 560
-    sun.shadow.bias = -0.0006
-    sun.shadow.normalBias = 0.035
+    sun.shadow.bias = -0.0012
+    sun.shadow.normalBias = 0.18
     sun.shadow.camera.updateProjectionMatrix()
     scene.add(sun)
     scene.add(sun.target)
@@ -567,6 +592,7 @@ export class Game {
     const atmosphere = new Atmosphere({ scene, theme, sun, hemi, amb, sky, quality: q })
     atmosphere.setMode(this.settings.timeOfDay, this.settings.weather)
     atmosphere.windStrength = this.settings.windStrength
+    atmosphere.snap()
 
     this.scene = scene
     if (this.renderPass) this.renderPass.scene = scene
@@ -582,17 +608,19 @@ export class Game {
       focus: new THREE.Vector3(),
       trackId: track.def.id,
     }
+    this.syncSkyGamma()
 
     const envToken = Symbol('env')
     this.envToken = envToken
     this.envTexture = null
     scene.environment = null
     if (q.env) {
-      const envKey = theme.prop === 'dead' ? 'sunset' : 'day'
+      const tod = this.settings.timeOfDay
+      const envKey = theme.prop === 'dead' || tod === 'sunset' || tod === 'dawn' ? 'sunset' : 'day'
       loadEnvMap(ENV_MAPS[envKey]).then((tex) => {
         if (!tex || this.envToken !== envToken) return
         this.envTexture = tex
-        if (!QUALITY_PRESETS[this.settings.quality].env) return
+        if (!QUALITY_PRESETS[this.effectiveQualityId]?.env) return
         scene.environment = tex
         scene.environmentIntensity = theme.prop === 'dead' ? 0.5 : 0.34
       })
@@ -1166,13 +1194,11 @@ export class Game {
 
     if (this.world) {
       const atmos = this.world.atmosphere
-      atmos?.update(dt, this.world.focus)
-      if (this.world.sun && this.world.focus) {
-        this.world.sun.target.position.copy(this.world.focus)
-        this.world.sun.position.set(this.world.focus.x + 70, this.world.focus.y + 120, this.world.focus.z + 40)
-      }
+      const allowFlash = effectiveMotionFx(this.settings.motionFx, this.settings.reducedMotion, readPrefersReducedMotion())
+      atmos?.update(dt, this.world.focus, { allowFlash })
+      this.world.track.setWetness(atmos?.rainAmount ?? 0)
       this.world.track.update(dt, time, atmos?.sunDir, this.sim?.raceTime ?? null)
-      this.world.track.nature?.update(dt, time, atmos?.windValue ?? 1)
+      this.world.track.nature?.update(dt, time, atmos?.windValue ?? 1, this.world.focus, atmos?.nightFactor ?? 0)
       if (this.smoke) this.smoke.update(dt)
       if (this.sparks) this.sparks.update(dt)
       if (this.skidMarks) this.skidMarks.update(dt)
@@ -1612,6 +1638,8 @@ export class Game {
   dispose() {
     cancelAnimationFrame(this.raf)
     window.removeEventListener('resize', this.onResize)
+    window.removeEventListener('orientationchange', this.onResize)
+    window.visualViewport?.removeEventListener('resize', this.onResize)
     window.removeEventListener('keydown', this.onKeyDown)
     window.removeEventListener('keyup', this.onKeyUp)
     window.removeEventListener('blur', this.onBlur)

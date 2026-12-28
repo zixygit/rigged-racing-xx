@@ -6,6 +6,23 @@ import { loadBests, saveTime, clearBests } from './ui/common.jsx'
 import { queryRecords, saveTimeTrialRecord } from './game/records.js'
 import { getActionHint } from './game/controls.js'
 import { isReducedMotionActive, readPrefersReducedMotion, effectiveMotionFx } from './game/accessibility.js'
+import { getDefaultDevice, shouldShowTouchControls } from './game/mobile.js'
+
+function readSystemSignals() {
+  if (typeof window === 'undefined') {
+    return { w: 1280, h: 720, coarsePointer: false, hoverNone: false, userAgent: '', platform: '', maxTouchPoints: 0 }
+  }
+  const vv = window.visualViewport
+  return {
+    w: Math.round(vv?.width || window.innerWidth),
+    h: Math.round(vv?.height || window.innerHeight),
+    coarsePointer: !!window.matchMedia?.('(pointer: coarse)')?.matches,
+    hoverNone: !!window.matchMedia?.('(hover: none)')?.matches,
+    userAgent: navigator.userAgent || '',
+    platform: navigator.platform || '',
+    maxTouchPoints: navigator.maxTouchPoints || 0,
+  }
+}
 import {
   getUtcDateKey,
   getMsUntilUtcMidnight,
@@ -95,7 +112,21 @@ export default function App() {
   const [bests, setBests] = useState(loadBests)
   const [toast, setToast] = useState(null)
   const [srAnnounce, setSrAnnounce] = useState('')
-  const [device, setDevice] = useState('keyboard')
+  const [rotateDismissed, setRotateDismissed] = useState(false)
+  const [viewport, setViewport] = useState(() => readSystemSignals())
+
+  useEffect(() => {
+    const update = () => setViewport(readSystemSignals())
+    window.addEventListener('resize', update)
+    window.addEventListener('orientationchange', update)
+    window.visualViewport?.addEventListener('resize', update)
+    return () => {
+      window.removeEventListener('resize', update)
+      window.removeEventListener('orientationchange', update)
+      window.visualViewport?.removeEventListener('resize', update)
+    }
+  }, [])
+  const [device, setDevice] = useState(() => getDefaultDevice(readSystemSignals()))
   const [rookiePrompt, setRookiePrompt] = useState(false)
   const [loading, setLoading] = useState({ done: 0, total: 2, label: 'Starting 3D engine…', determinate: true })
   const [webglError, setWebglError] = useState(null)
@@ -111,7 +142,7 @@ export default function App() {
   const dailyChallenge = buildDailyChallenge(utcDateKey)
   const dailyBest = getDailyBest(dailyState, utcDateKey)
 
-  const deviceRef = useRef('keyboard')
+  const deviceRef = useRef(device)
   deviceRef.current = device
   const lastLaunchRef = useRef({ mode: 'race' })
   const showPerf = isPerfOverlayEnabled()
@@ -314,6 +345,8 @@ export default function App() {
 
         unlockAudio = () => game?.initAudio()
         window.addEventListener('pointerdown', unlockAudio, { once: true })
+        window.addEventListener('touchstart', unlockAudio, { once: true, passive: true })
+        window.addEventListener('touchend', unlockAudio, { once: true, passive: true })
         window.addEventListener('keydown', unlockAudio, { once: true })
       } catch (err) {
         if (!cancelled) {
@@ -328,6 +361,8 @@ export default function App() {
       cancelled = true
       if (unlockAudio) {
         window.removeEventListener('pointerdown', unlockAudio)
+        window.removeEventListener('touchstart', unlockAudio)
+        window.removeEventListener('touchend', unlockAudio)
         window.removeEventListener('keydown', unlockAudio)
       }
       clearTimeout(toastTimer.current)
@@ -519,13 +554,12 @@ export default function App() {
     weather: profile.weather || 'clear',
     assisted: false,
   })[0]?.time
-  const coarsePointer =
-    typeof window !== 'undefined' && window.matchMedia && window.matchMedia('(pointer: coarse)').matches
-  const touchVisible = profile.touchMode === 'on' || (profile.touchMode === 'auto' && coarsePointer)
+  const touchVisible = shouldShowTouchControls(profile.touchMode, viewport)
+  const showRotateHint = screen === 'race' && touchVisible && viewport.h > viewport.w && !rotateDismissed
 
   return (
     <ErrorBoundary onReset={quitToMenu}>
-      <div className="app">
+      <div className={`app ${touchVisible && screen === 'race' ? 'touchActive' : ''}`}>
         <canvas
           ref={canvasRef}
           className="sceneCanvas"
@@ -716,6 +750,14 @@ export default function App() {
 
         {screen === 'race' && (
           <>
+            {showRotateHint && (
+              <div className="rotateHint" role="status">
+                <span>↻ Rotate phone for a wider view</span>
+                <button onClick={() => setRotateDismissed(true)} aria-label="Dismiss rotate tip">
+                  ✕
+                </button>
+              </div>
+            )}
             <HUD
               hud={hud}
               config={config}

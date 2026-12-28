@@ -220,50 +220,50 @@ export function leafAtlas(kind = 'broad') {
   g.clearRect(0, 0, w, h)
   const tones = ['#eaf3dd', '#d7e6c6', '#f4f8e8', '#c9ddb6', '#bfd8ab']
   if (kind === 'needle') {
-    // Fir twigs: a central stem with short needles.
-    for (let b = 0; b < 7; b++) {
-      const bx = 20 + b * 34
-      g.strokeStyle = '#cfdcc0'
-      g.lineWidth = 2
+    // Lush fir boughs: thick overlapping pine sprays so mipmaps never vanish at distance.
+    for (let b = 0; b < 5; b++) {
+      const bx = 28 + b * 50
+      g.strokeStyle = '#c5d6b2'
+      g.lineWidth = 6
       g.beginPath()
       g.moveTo(bx, 250)
-      g.quadraticCurveTo(bx + 8, 150, bx + 2, 20)
+      g.quadraticCurveTo(bx + 8, 145, bx + 2, 16)
       g.stroke()
-      for (let i = 0; i < 26; i++) {
-        const t = i / 26
-        const y = 240 - t * 210
-        const len = 20 * (1 - t * 0.6)
-        g.strokeStyle = tones[i % tones.length]
-        g.lineWidth = 1.5
-        g.beginPath()
-        g.moveTo(bx + 4, y)
-        g.lineTo(bx + 4 - len, y - 6)
-        g.stroke()
-        g.beginPath()
-        g.moveTo(bx + 4, y)
-        g.lineTo(bx + 4 + len, y - 6)
-        g.stroke()
+      for (let i = 0; i < 20; i++) {
+        const t = i / 20
+        const y = 242 - t * 212
+        const len = 36 * (1 - t * 0.48)
+        g.fillStyle = tones[i % tones.length]
+        for (const s of [-1, 1]) {
+          g.beginPath()
+          g.moveTo(bx + 3, y + 6)
+          g.lineTo(bx + 3 + s * len, y - 10)
+          g.lineTo(bx + 3, y - 12)
+          g.closePath()
+          g.fill()
+        }
       }
     }
   } else if (kind === 'frond') {
-    // Palm frond: central rib with long leaflets.
-    g.strokeStyle = '#d8e6c2'
-    g.lineWidth = 3
+    // Full tropical palm frond: solid central rib with broad curved leaflets.
+    g.strokeStyle = '#c8dba9'
+    g.lineWidth = 7
     g.beginPath()
     g.moveTo(128, 254)
     g.lineTo(128, 6)
     g.stroke()
-    for (let i = 0; i < 44; i++) {
-      const t = i / 44
-      const y = 248 - t * 236
-      const len = 36 + 58 * Math.sin(t * Math.PI)
-      g.strokeStyle = tones[i % tones.length]
-      g.lineWidth = 3.2
+    for (let i = 0; i < 30; i++) {
+      const t = i / 30
+      const y = 246 - t * 230
+      const len = 48 + 64 * Math.sin(t * Math.PI)
+      g.fillStyle = tones[i % tones.length]
       for (const s of [-1, 1]) {
         g.beginPath()
-        g.moveTo(128, y)
-        g.quadraticCurveTo(128 + s * len * 0.6, y - 4, 128 + s * len, y + 16)
-        g.stroke()
+        g.moveTo(128, y + 5)
+        g.quadraticCurveTo(128 + s * len * 0.55, y - 9, 128 + s * len, y + 18)
+        g.quadraticCurveTo(128 + s * len * 0.55, y + 7, 128, y - 3)
+        g.closePath()
+        g.fill()
       }
     }
   } else {

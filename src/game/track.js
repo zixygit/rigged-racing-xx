@@ -59,9 +59,80 @@ export class Track {
     this.itemBoxes = []
     this.boostPads = []
     this.hazards = []
+    this.smokePlumes = []
+    this.shoreMat = null
+    this.roadMat = null
+    this.curbMat = null
+    this._wetness = -1
     this.group = new THREE.Group()
     this.group.name = 'track'
     this.time = 0
+    this.isOceanTheme = this.theme.prop === 'palm' || this.theme.prop === 'dead'
+    // Coarse track center cache for fast deterministic terrainHeightAt queries.
+    this._coarsePts = []
+    for (let i = 0; i < this.N; i += 5) {
+      const c = this.centers[i]
+      this._coarsePts.push(c.x, c.z)
+    }
+    this._terrainSeed = 17 + this.def.id.split('').reduce((s, ch) => s + ch.charCodeAt(0) * 13, 0)
+  }
+
+  /**
+   * Pure deterministic height field for the sculpted visual terrain.
+   * Stays strictly flat at -0.35 across the driveable fall-off corridor
+   * (<= halfWidth + 13 m) so physics ground collisions never clip.
+   */
+  terrainHeightAt(x, z) {
+    const pts = this._coarsePts
+    let minD2 = Infinity
+    for (let i = 0; i < pts.length; i += 2) {
+      const dx = x - pts[i]
+      const dz = z - pts[i + 1]
+      const d2 = dx * dx + dz * dz
+      if (d2 < minD2) minD2 = d2
+    }
+    const dist = Math.sqrt(minD2)
+    const flatEdge = this.halfWidth + 13.5
+    if (dist <= flatEdge) return -0.35
+
+    const t = Math.min(1, Math.max(0, (dist - flatEdge) / 68))
+    const blend = t * t * (3 - 2 * t)
+    const s = this._terrainSeed * 0.031
+    const r = Math.hypot(x, z)
+
+    const ridge =
+      Math.sin(x * 0.014 + s) * Math.cos(z * 0.012 - s * 0.7) * 0.55 +
+      Math.sin((x + z) * 0.023 + s * 1.4) * 0.28 +
+      Math.cos((x - z) * 0.041 - s) * 0.14
+    const absRidge = Math.abs(Math.sin(x * 0.011 - z * 0.013 + s * 0.5))
+
+    let h = -0.35
+    const th = this.def.theme
+    if (th === 'alpine') {
+      h = -0.35 + blend * (12 + Math.max(0, ridge + 0.35) * 28 + absRidge * 18)
+    } else if (th === 'desert') {
+      const dune = Math.sin(x * 0.022 + Math.sin(z * 0.011 + s) * 2.1) * 0.5 + 0.5
+      h = -0.35 + blend * (2.5 + dune * 13 + Math.max(0, ridge) * 7)
+    } else if (th === 'jungle') {
+      h = -0.35 + blend * (6 + Math.max(0, ridge + 0.4) * 16 + absRidge * 9)
+    } else if (th === 'volcano') {
+      h = -0.35 + blend * (5 + absRidge * 22 + Math.max(0, ridge) * 14)
+    } else {
+      // beach / coastal dunes
+      h = -0.35 + blend * (1.8 + Math.max(0, ridge + 0.45) * 6.8)
+    }
+
+    // Slope ocean & volcanic islands gracefully below sea/lava level (-1.6).
+    if (this.isOceanTheme) {
+      const shoreStart = th === 'volcano' ? 235 : 225
+      const shoreEnd = th === 'volcano' ? 375 : 345
+      const wobble = Math.sin(Math.atan2(z, x) * 5 + s) * 24 + Math.cos(Math.atan2(z, x) * 3 - s) * 18
+      const st = Math.min(1, Math.max(0, (r - (shoreStart + wobble)) / (shoreEnd - shoreStart)))
+      const sb = st * st * (3 - 2 * st)
+      const safeKeep = Math.min(1, Math.max(0, (dist - flatEdge) / 28))
+      h = h * (1 - sb * safeKeep) + -5.8 * (sb * safeKeep)
+    }
+    return h
   }
 
   nearestIndex(pos, hint) {
@@ -153,18 +224,54 @@ export class Track {
     const visual = new THREE.Group()
     const ground = groundTextures(theme.ground, theme.ground2)
 
+    const groundGeo = new THREE.PlaneGeometry(1400, 1400, 112, 112)
+    groundGeo.rotateX(-Math.PI / 2)
+    const pos = groundGeo.attributes.position
+    const colors = new Float32Array(pos.count * 3)
+    const baseTint = new THREE.Color(0xffffff)
+    const lowTint = new THREE.Color(theme.ground2).lerp(new THREE.Color(0x555248), 0.25)
+    const wetTint = new THREE.Color(theme.prop === 'dead' ? 0x3b2420 : 0x8f7c5c)
+    const ridgeTint = new THREE.Color(
+      this.def.theme === 'alpine' ? 0xeef5fc : this.def.theme === 'volcano' ? 0x2e2423 : theme.ground
+    )
+    const col = new THREE.Color()
+    const s = this._terrainSeed * 0.05
+    for (let i = 0; i < pos.count; i++) {
+      const vx = pos.getX(i)
+      const vz = pos.getZ(i)
+      const vy = this.terrainHeightAt(vx, vz)
+      pos.setY(i, vy)
+      // Macro anti-tiling color variation + shoreline wet band + ridge shading
+      const macro = 0.9 + 0.1 * Math.sin(vx * 0.017 + s) * Math.cos(vz * 0.015 - s)
+      col.copy(baseTint)
+      if (this.isOceanTheme && vy < -0.55) {
+        const w = clamp((-0.55 - vy) / 1.4, 0, 1)
+        col.lerp(wetTint, w * 0.55)
+      } else if (vy > 3.5) {
+        const up = clamp((vy - 3.5) / 26, 0, 1)
+        col.lerp(this.def.theme === 'alpine' ? ridgeTint : lowTint, up * 0.45)
+      } else {
+        col.lerp(lowTint, clamp((Math.sin(vx * 0.025 - vz * 0.02 + s) * 0.5 + 0.5) * 0.18, 0, 0.22))
+      }
+      col.multiplyScalar(macro)
+      colors[i * 3] = col.r
+      colors[i * 3 + 1] = col.g
+      colors[i * 3 + 2] = col.b
+    }
+    groundGeo.setAttribute('color', new THREE.BufferAttribute(colors, 3))
+    groundGeo.computeVertexNormals()
+
     this.ground = new THREE.Mesh(
-      new THREE.PlaneGeometry(1400, 1400),
+      groundGeo,
       new THREE.MeshStandardMaterial({
         map: ground.map,
         normalMap: ground.normalMap,
         normalScale: new THREE.Vector2(0.85, 0.85),
+        vertexColors: true,
         roughness: 0.97,
         metalness: 0,
       })
     )
-    this.ground.rotation.x = -Math.PI / 2
-    this.ground.position.y = -0.35
     this.ground.receiveShadow = true
     visual.add(this.ground)
 
@@ -190,14 +297,73 @@ export class Track {
     })
 
     this.waters = []
-    const hasOcean = theme.prop === 'palm' || theme.prop === 'dead'
-    if (hasOcean) {
+    if (this.isOceanTheme) {
       this.water = this.makeWater(6000, 0, -1.6, theme.water, theme.prop === 'dead' ? 2 : 1, theme)
       visual.add(this.water)
+      // Animated coastal surf foam / volcanic magma rim where the island meets the sea.
+      const foamPts = 96
+      const shorePos = []
+      const shoreUv = []
+      const shoreIdx = []
+      const shoreBase = this.def.theme === 'volcano' ? 268 : 254
+      const sr = this._terrainSeed * 0.031
+      for (let i = 0; i <= foamPts; i++) {
+        const a = (i / foamPts) * Math.PI * 2
+        const wobble = Math.sin(a * 5 + sr) * 24 + Math.cos(a * 3 - sr) * 18
+        const rIn = shoreBase + wobble - 18
+        const rOut = shoreBase + wobble + 26
+        shorePos.push(Math.cos(a) * rIn, -1.48, Math.sin(a) * rIn)
+        shorePos.push(Math.cos(a) * rOut, -1.5, Math.sin(a) * rOut)
+        shoreUv.push(i / 8, 0, i / 8, 1)
+      }
+      for (let i = 0; i < foamPts; i++) {
+        const k = i * 2
+        shoreIdx.push(k, k + 1, k + 2, k + 1, k + 3, k + 2)
+      }
+      const shoreGeo = new THREE.BufferGeometry()
+      shoreGeo.setAttribute('position', new THREE.Float32BufferAttribute(shorePos, 3))
+      shoreGeo.setAttribute('uv', new THREE.Float32BufferAttribute(shoreUv, 2))
+      shoreGeo.setIndex(shoreIdx)
+      const isLava = this.def.theme === 'volcano'
+      this.shoreMat = new THREE.ShaderMaterial({
+        uniforms: {
+          uTime: { value: 0 },
+          uColor: { value: new THREE.Color(isLava ? 0xff7b22 : 0xeffeff) },
+          uIsLava: { value: isLava ? 1 : 0 },
+        },
+        transparent: true,
+        depthWrite: false,
+        blending: isLava ? THREE.AdditiveBlending : THREE.NormalBlending,
+        vertexShader: `
+          varying vec2 vUv;
+          void main() {
+            vUv = uv;
+            gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.0);
+          }
+        `,
+        fragmentShader: `
+          uniform float uTime;
+          uniform vec3 uColor;
+          uniform float uIsLava;
+          varying vec2 vUv;
+          void main() {
+            float wave1 = sin(vUv.y * 16.0 - uTime * 2.2 + sin(vUv.x * 4.0) * 1.4);
+            float wave2 = sin(vUv.y * 10.0 - uTime * 1.3 + vUv.x * 2.5);
+            float edge = sin(vUv.y * 3.14159);
+            float band = smoothstep(0.25, 0.85, wave1 * 0.6 + wave2 * 0.4) * edge;
+            float alpha = uIsLava > 0.5 ? band * 0.55 + edge * 0.16 : band * 0.48 + pow(1.0 - vUv.y, 3.0) * 0.18 * edge;
+            if (alpha < 0.02) discard;
+            gl_FragColor = vec4(uColor, alpha);
+          }
+        `,
+      })
+      const shoreMesh = new THREE.Mesh(shoreGeo, this.shoreMat)
+      visual.add(shoreMesh)
     } else {
       // A lake set back from the circuit.
       const spot = this.findLakeSpot()
       if (spot) {
+        const lakeY = Math.max(-0.26, this.terrainHeightAt(spot.x, spot.z) + 0.15)
         const shore = new THREE.Mesh(
           new THREE.CircleGeometry(150, 44),
           new THREE.MeshStandardMaterial({
@@ -206,10 +372,10 @@ export class Track {
           })
         )
         shore.rotation.x = -Math.PI / 2
-        shore.position.set(spot.x, -0.34, spot.z)
+        shore.position.set(spot.x, lakeY - 0.08, spot.z)
         shore.receiveShadow = true
         visual.add(shore)
-        this.water = this.makeWater(240, spot.x, -0.26, theme.water, 1, theme)
+        this.water = this.makeWater(240, spot.x, lakeY, theme.water, 1, theme)
         this.water.position.z = spot.z
         visual.add(this.water)
       }
@@ -309,6 +475,7 @@ export class Track {
     geo.setIndex(idx)
     geo.computeVertexNormals()
     const roadMat = new THREE.MeshStandardMaterial({ map: roadTex, roughness: 0.92, metalness: 0.04 })
+    this.roadMat = roadMat
     const road = new THREE.Mesh(geo, roadMat)
     road.receiveShadow = true
     this.group.add(road)
@@ -414,27 +581,59 @@ export class Track {
     curbGeo.setAttribute('color', new THREE.Float32BufferAttribute(curbCol, 3))
     curbGeo.setIndex(curbIdx)
     curbGeo.computeVertexNormals()
-    const curbs = new THREE.Mesh(
-      curbGeo,
-      new THREE.MeshStandardMaterial({ vertexColors: true, roughness: 0.82 })
-    )
+    const curbMat = new THREE.MeshStandardMaterial({ vertexColors: true, roughness: 0.82 })
+    this.curbMat = curbMat
+    const curbs = new THREE.Mesh(curbGeo, curbMat)
     curbs.receiveShadow = true
     this.group.add(curbs)
 
-    // Guardrail posts along elevated road edges so drop-offs are clearly readable.
+    // Guardrail posts, continuous steel W-beam rails, and concrete viaduct piers on elevated spans.
     const postMatrices = []
+    const railMatrices = []
+    const pierMatrices = []
     const dummy = new THREE.Object3D()
-    for (let i = 0; i < N; i += 8) {
+    const pA = new THREE.Vector3()
+    const pB = new THREE.Vector3()
+    const mid = new THREE.Vector3()
+    const step = 8
+    for (let i = 0; i < N; i += step) {
       const c = this.centers[i]
       if (c.y < 0.7) continue
+      const nextIdx = (i + step) % N
+      const cNext = this.centers[nextIdx]
       const r = this.rights[i]
+      const rNext = this.rights[nextIdx]
       const h = this.headingAt(i)
       for (const sign of [1, -1]) {
-        dummy.position.set(c.x + r.x * (half + curbW + 0.1) * sign, c.y + 0.45, c.z + r.z * (half + curbW + 0.1) * sign)
+        const edge = (half + curbW + 0.1) * sign
+        pA.set(c.x + r.x * edge, c.y + 0.45, c.z + r.z * edge)
+        dummy.position.copy(pA)
         dummy.rotation.set(0, h, 0)
         dummy.scale.set(1, 1, 1)
         dummy.updateMatrix()
         postMatrices.push(dummy.matrix.clone())
+
+        if (cNext.y >= 0.7) {
+          pB.set(cNext.x + rNext.x * edge, cNext.y + 0.45, cNext.z + rNext.z * edge)
+          const len = pA.distanceTo(pB)
+          mid.copy(pA).add(pB).multiplyScalar(0.5)
+          dummy.position.set(mid.x, mid.y + 0.24, mid.z)
+          dummy.lookAt(pB.x, pB.y + 0.24, pB.z)
+          dummy.scale.set(0.14, 0.26, len + 0.08)
+          dummy.updateMatrix()
+          railMatrices.push(dummy.matrix.clone())
+        }
+      }
+      // Viaduct concrete support piers under tall elevated climbs (top tucked cleanly below asphalt).
+      if (c.y >= 2.6 && i % (step * 4) === 0) {
+        const pierH = c.y + 0.5
+        for (const sign of [-0.52, 0.52]) {
+          dummy.position.set(c.x + r.x * half * sign, pierH * 0.5 - 0.62, c.z + r.z * half * sign)
+          dummy.rotation.set(0, h, 0)
+          dummy.scale.set(1.25, pierH, 1.85)
+          dummy.updateMatrix()
+          pierMatrices.push(dummy.matrix.clone())
+        }
       }
     }
     if (postMatrices.length) {
@@ -447,6 +646,46 @@ export class Track {
       postMesh.instanceMatrix.needsUpdate = true
       postMesh.castShadow = true
       this.group.add(postMesh)
+    }
+    if (railMatrices.length) {
+      const railMesh = new THREE.InstancedMesh(
+        new THREE.BoxGeometry(1, 1, 1),
+        new THREE.MeshStandardMaterial({ color: 0xd0d6de, roughness: 0.42, metalness: 0.65 }),
+        railMatrices.length
+      )
+      railMatrices.forEach((m, i) => railMesh.setMatrixAt(i, m))
+      railMesh.instanceMatrix.needsUpdate = true
+      railMesh.receiveShadow = true
+      this.group.add(railMesh)
+    }
+    if (pierMatrices.length) {
+      const pierMesh = new THREE.InstancedMesh(
+        new THREE.BoxGeometry(1, 1, 1),
+        new THREE.MeshStandardMaterial({ color: this.theme.prop === 'dead' ? 0x453b3b : 0x8e9298, roughness: 0.92, metalness: 0.05 }),
+        pierMatrices.length
+      )
+      pierMatrices.forEach((m, i) => pierMesh.setMatrixAt(i, m))
+      pierMesh.instanceMatrix.needsUpdate = true
+      pierMesh.castShadow = true
+      pierMesh.receiveShadow = true
+      this.group.add(pierMesh)
+    }
+  }
+
+  /** Smoothly transition road and curb roughness/albedo for rain & storm wetness. */
+  setWetness(rainF) {
+    const w = clamp(rainF || 0, 0, 1)
+    if (Math.abs(w - this._wetness) < 0.015) return
+    this._wetness = w
+    if (this.roadMat) {
+      this.roadMat.roughness = 0.92 - w * 0.64
+      this.roadMat.metalness = 0.04 + w * 0.16
+      const shade = 1 - w * 0.22
+      this.roadMat.color.setRGB(shade, shade * (1 + w * 0.02), shade * (1 + w * 0.05))
+    }
+    if (this.curbMat) {
+      this.curbMat.roughness = 0.82 - w * 0.5
+      this.curbMat.metalness = w * 0.08
     }
   }
 
@@ -938,19 +1177,19 @@ export class Track {
 
   makeSignTexture(text, bgHex = '#ffbe3b', fgHex = '#1a1204') {
     const c = document.createElement('canvas')
-    c.width = 128
-    c.height = 64
+    c.width = 256
+    c.height = 96
     const g = c.getContext('2d')
     g.fillStyle = bgHex
-    g.fillRect(0, 0, 128, 64)
+    g.fillRect(0, 0, 256, 96)
     g.strokeStyle = fgHex
-    g.lineWidth = 6
-    g.strokeRect(3, 3, 122, 58)
+    g.lineWidth = 8
+    g.strokeRect(5, 5, 246, 86)
     g.fillStyle = fgHex
-    g.font = 'bold 26px Arial Black, Arial'
+    g.font = 'bold 34px Arial Black, Arial'
     g.textAlign = 'center'
     g.textBaseline = 'middle'
-    g.fillText(text, 64, 34)
+    g.fillText(text, 128, 50, 224)
     const tex = new THREE.CanvasTexture(c)
     tex.colorSpace = THREE.SRGBColorSpace
     return tex
@@ -1136,85 +1375,159 @@ export class Track {
     const rng = mulberry32(6464 + this.def.id.length * 37)
     const group = new THREE.Group()
     group.name = 'distant'
-
-    // Rolling hills fill the horizon behind the track.
-    const hillGeo = new THREE.SphereGeometry(1, 20, 12)
-    for (let i = 0; i < 20; i++) {
-      const a = rng() * Math.PI * 2
-      const dist = 400 + rng() * 300
-      const s = 60 + rng() * 150
-      const hill = new THREE.Mesh(
-        hillGeo,
-        new THREE.MeshStandardMaterial({
-          color: new THREE.Color(theme.ground2).offsetHSL(0, -0.04, (rng() - 0.5) * 0.08),
-          roughness: 1,
-        })
-      )
-      hill.position.set(Math.cos(a) * dist, -s * 0.66, Math.sin(a) * dist)
-      hill.scale.set(s * (1 + rng() * 0.7), s * (0.3 + rng() * 0.4), s * (1 + rng() * 0.7))
-      group.add(hill)
-    }
+    this.smokePlumes = []
 
     const profiles = {
-      volcano: { rock: 0x35292a, snow: null, count: 5, min: 150, max: 300 },
-      mesas: { rock: 0xb5794a, snow: null, count: 9, min: 90, max: 170 },
-      islands: { rock: 0x2f6b45, snow: null, count: 7, min: 110, max: 230 },
-      peaks: { rock: 0x6b737d, snow: 0xf4f9ff, count: 11, min: 190, max: 360 },
-      trees: { rock: 0x435440, snow: null, count: 9, min: 130, max: 250 },
+      volcano: { rock: 0x35292a, snow: null, count: 6, min: 170, max: 320, kind: 'caldera' },
+      mesas: { rock: 0xb5794a, snow: null, count: 10, min: 95, max: 185, kind: 'mesa' },
+      islands: { rock: 0x2f6b45, snow: null, count: 8, min: 95, max: 210, kind: 'island' },
+      peaks: { rock: 0x5c6674, snow: 0xf4f9ff, count: 14, min: 210, max: 390, kind: 'peak' },
+      trees: { rock: 0x3e543f, snow: null, count: 11, min: 135, max: 260, kind: 'ridge' },
     }
     const prof = profiles[theme.distance] || profiles.trees
+
+    // Low perimeter foothills (skipped on open-sea beach islands so the ocean horizon stays clean).
+    if (prof.kind !== 'island') {
+      const hillGeo = new THREE.ConeGeometry(1, 1, 14, 3)
+      const hPos = hillGeo.attributes.position
+      for (let i = 0; i < hPos.count; i++) {
+        const x = hPos.getX(i)
+        const y = hPos.getY(i)
+        const z = hPos.getZ(i)
+        const radNoise = 1 + Math.sin(Math.atan2(z, x) * 5) * 0.14 + Math.cos(y * 3 + x * 2) * 0.08
+        hPos.setX(i, x * radNoise)
+        hPos.setZ(i, z * radNoise)
+      }
+      hillGeo.computeVertexNormals()
+      for (let i = 0; i < 14; i++) {
+        const a = (i / 14) * Math.PI * 2 + (rng() - 0.5) * 0.25
+        const dist = 540 + rng() * 240
+        const s = 110 + rng() * 140
+        const hill = new THREE.Mesh(
+          hillGeo,
+          new THREE.MeshStandardMaterial({
+            color: new THREE.Color(prof.rock).lerp(new THREE.Color(theme.ground2), 0.45).offsetHSL(0, -0.05, (rng() - 0.5) * 0.08),
+            roughness: 1,
+          })
+        )
+        hill.position.set(Math.cos(a) * dist, s * 0.06 - 24, Math.sin(a) * dist)
+        hill.scale.set(s * (1.25 + rng() * 0.7), s * (0.36 + rng() * 0.22), s * (1.25 + rng() * 0.7))
+        hill.rotation.y = rng() * Math.PI * 2
+        group.add(hill)
+      }
+    }
+
     for (let i = 0; i < prof.count; i++) {
-      const a = (i / prof.count) * Math.PI * 2 + rng() * 0.45
-      const dist = 780 + rng() * 420
+      const a = (i / prof.count) * Math.PI * 2 + rng() * 0.35
+      const dist = prof.kind === 'island' ? 880 + rng() * 440 : 800 + rng() * 440
       const height = prof.min + rng() * (prof.max - prof.min)
-      const radius = height * (1.3 + rng() * 0.8)
-      const m = this.makeMountain(rng, radius, height, prof.rock, prof.snow)
-      m.position.set(Math.cos(a) * dist, height * 0.22 - 12, Math.sin(a) * dist)
+      const radius = height * (prof.kind === 'mesa' ? 1.45 : prof.kind === 'island' ? 1.85 : 1.15 + rng() * 0.55)
+      const m = this.makeMountain(rng, radius, height, prof.rock, prof.snow, prof.kind)
+      m.position.set(Math.cos(a) * dist, prof.kind === 'island' ? -8 : -44, Math.sin(a) * dist)
       m.rotation.y = rng() * Math.PI * 2
       group.add(m)
-      if (theme.distance === 'volcano' && i < 2) {
+
+      if (prof.kind === 'caldera' && i < 3) {
         const glow = new THREE.Mesh(
-          new THREE.ConeGeometry(radius * 0.1, height * 0.12, 9),
-          new THREE.MeshBasicMaterial({ color: 0xff5a1f })
+          new THREE.CircleGeometry(radius * 0.16, 16),
+          new THREE.MeshBasicMaterial({ color: 0xff6b24 })
         )
-        glow.position.set(m.position.x, height * 0.34, m.position.z)
+        glow.rotation.x = -Math.PI / 2
+        glow.position.set(m.position.x, height * 0.84 - 16, m.position.z)
         group.add(glow)
+
+        // Drifting dark volcanic smoke plume rising out of the caldera.
+        for (let k = 0; k < 4; k++) {
+          const puff = new THREE.Mesh(
+            new THREE.IcosahedronGeometry(radius * (0.1 + k * 0.04), 1),
+            new THREE.MeshStandardMaterial({
+              color: 0x3b3032,
+              roughness: 1,
+              transparent: true,
+              opacity: 0.42 - k * 0.08,
+              depthWrite: false,
+            })
+          )
+          puff.position.set(m.position.x, height * 0.9 + k * 34, m.position.z)
+          group.add(puff)
+          this.smokePlumes.push({
+            mesh: puff,
+            baseX: m.position.x,
+            baseY: height * 0.9 - 10,
+            baseZ: m.position.z,
+            phase: i * 1.9 + k * 0.25,
+            span: 170,
+          })
+        }
       }
     }
 
     this.group.add(group)
   }
 
-  /** Rounded mountain dome with ridge noise and height-based snow. */
-  makeMountain(rng, radius, height, rockColor, snowColor) {
-    const geo = new THREE.SphereGeometry(1, 40, 22)
+  /** Sculpted distant landmark: sharp ridged peak, stratified mesa, caldera, or coastal island. */
+  makeMountain(rng, radius, height, rockColor, snowColor, kind = 'peak') {
+    const geo = new THREE.CylinderGeometry(
+      kind === 'mesa' ? 0.56 : kind === 'caldera' ? 0.2 : kind === 'island' ? 0.34 : 0.05,
+      1.0,
+      1.0,
+      36,
+      14,
+      false
+    )
+    geo.translate(0, 0.5, 0)
     const pos = geo.attributes.position
     const colors = new Float32Array(pos.count * 3)
     const rock = new THREE.Color(rockColor)
+    const strata = new THREE.Color(rockColor).offsetHSL(0.015, 0.08, 0.14)
+    const beachCol = new THREE.Color(0xe6cf93)
     const snow = snowColor != null ? new THREE.Color(snowColor) : null
     const c = new THREE.Color()
-    const seed = rng() * 10
+    const seed = rng() * 12
+
     for (let i = 0; i < pos.count; i++) {
       const x = pos.getX(i)
       const y = pos.getY(i)
       const z = pos.getZ(i)
-      const t = clamp((y + 1) / 2, 0, 1)
+      const ang = Math.atan2(z, x)
       const ridge =
         1 +
-        Math.sin(x * 3.1 + z * 2.3 + seed) * 0.16 +
-        Math.sin(x * 6.7 - z * 5.1 + seed * 2) * 0.07 +
-        Math.cos(z * 9.3 - x * 4.4) * 0.04
-      const bump = Math.sin(x * 8.1 + z * 6.2 + seed) * 0.04 + Math.cos(x * 13.0 - z * 11.0) * 0.02
-      pos.setXYZ(i, x * radius * ridge, (y + bump) * height * 0.5, z * radius * ridge)
-      c.copy(rock).offsetHSL((rng() - 0.5) * 0.02, 0, Math.sin(t * 9 + seed) * 0.06)
-      if (snow) c.lerp(snow, clamp((t - 0.7 - Math.sin(x * 5 + z * 5) * 0.04) / 0.08, 0, 1))
+        Math.sin(ang * 4 + seed) * 0.18 +
+        Math.cos(ang * 7 - seed * 1.3 + y * 3.1) * 0.11 +
+        Math.abs(Math.sin(ang * 5 - y * 2.2)) * 0.12
+      const flare = 1 + Math.pow(1 - y, 2.2) * (kind === 'island' ? 0.55 : 0.32)
+      const yOffset =
+        kind === 'caldera' && y > 0.92 && Math.hypot(x, z) < 0.16
+          ? -0.08
+          : kind === 'mesa'
+          ? 0
+          : Math.sin(ang * 6 + seed) * 0.03 * y
+      pos.setXYZ(i, x * radius * ridge * flare, (y + yOffset) * height, z * radius * ridge * flare)
+
+      c.copy(rock)
+      if (kind === 'mesa') {
+        const band = Math.sin(y * 28 + seed) * 0.5 + 0.5
+        c.lerp(strata, band * 0.65)
+      } else if (kind === 'island') {
+        if (y < 0.16) c.copy(beachCol)
+        else c.lerp(strata, y * 0.25)
+      } else if (kind === 'caldera') {
+        c.offsetHSL(0, 0, Math.sin(y * 14 + seed) * 0.05)
+        if (y > 0.86) c.lerp(new THREE.Color(0xff5a1f), clamp((y - 0.86) / 0.14, 0, 1) * 0.55)
+      } else {
+        c.offsetHSL((rng() - 0.5) * 0.02, 0, Math.sin(y * 16 + seed) * 0.06)
+        if (snow) {
+          const snowLine = 0.52 + Math.sin(ang * 5 + seed) * 0.09
+          c.lerp(snow, clamp((y - snowLine) / 0.14, 0, 1))
+        }
+      }
       colors[i * 3] = c.r
       colors[i * 3 + 1] = c.g
       colors[i * 3 + 2] = c.b
     }
     geo.setAttribute('color', new THREE.BufferAttribute(colors, 3))
     geo.computeVertexNormals()
-    return new THREE.Mesh(geo, new THREE.MeshStandardMaterial({ vertexColors: true, roughness: 1 }))
+    return new THREE.Mesh(geo, new THREE.MeshStandardMaterial({ vertexColors: true, roughness: 0.96, metalness: 0.02 }))
   }
 
   _legacyDistant() {
@@ -1301,6 +1614,22 @@ export class Track {
   update(dt, time, sunDir, simTime = null) {
     this.time += dt
     const hTime = simTime != null ? simTime : this.time
+    if (this.shoreMat) {
+      this.shoreMat.uniforms.uTime.value = time
+    }
+    if (this.smokePlumes && this.smokePlumes.length) {
+      for (const sp of this.smokePlumes) {
+        const cycle = (time * 0.06 + sp.phase) % 1
+        sp.mesh.position.set(
+          sp.baseX + cycle * 65 + Math.sin(time * 0.35 + sp.phase * 4) * 14,
+          sp.baseY + cycle * sp.span,
+          sp.baseZ + cycle * 28
+        )
+        const sc = 0.8 + cycle * 1.9
+        sp.mesh.scale.setScalar(sc)
+        sp.mesh.material.opacity = Math.sin(cycle * Math.PI) * 0.4
+      }
+    }
     if (this.waters) {
       for (const w of this.waters) {
         const m = w.mesh.material
@@ -1359,33 +1688,39 @@ export function buildSky(theme, manualGamma = false) {
   const uniforms = {
     topColor: { value: new THREE.Color(theme.skyTop) },
     bottomColor: { value: new THREE.Color(theme.skyBottom) },
+    fogColor: { value: new THREE.Color(theme.fog) },
     offset: { value: 40 },
-    exponent: { value: 0.34 },
+    exponent: { value: 0.38 },
     sunDir: { value: new THREE.Vector3(0.42, 0.52, 0.74).normalize() },
     sunColor: { value: new THREE.Color(theme.sun) },
-    sunPower: { value: theme.prop === 'dead' ? 0.5 : 1 },
+    sunPower: { value: theme.prop === 'dead' ? 0.55 : 1 },
     encodeGamma: { value: manualGamma ? 1 : 0 },
     starOpacity: { value: 0 },
     moonDir: { value: new THREE.Vector3(-0.4, 0.6, -0.5).normalize() },
+    uCloudTime: { value: 0 },
+    uCloudCover: { value: theme.prop === 'dead' ? 0.58 : 0.42 },
+    uCloudLit: { value: new THREE.Color(0xffffff) },
+    uCloudShadow: { value: new THREE.Color(0x7c97b8) },
+    uFlash: { value: 0 },
     uTime: { value: 0 },
   }
   const sky = new THREE.Mesh(
-    new THREE.SphereGeometry(2000, 32, 16),
+    new THREE.SphereGeometry(2000, 40, 24),
     new THREE.ShaderMaterial({
       uniforms,
       side: THREE.BackSide,
       depthWrite: false,
       vertexShader: `
-        varying vec3 vWorldPosition;
+        varying vec3 vWorldDir;
         void main() {
-          vec4 worldPosition = modelMatrix * vec4(position, 1.0);
-          vWorldPosition = worldPosition.xyz;
+          vWorldDir = normalize(position);
           gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.0);
         }
       `,
       fragmentShader: `
         uniform vec3 topColor;
         uniform vec3 bottomColor;
+        uniform vec3 fogColor;
         uniform float offset;
         uniform float exponent;
         uniform vec3 sunDir;
@@ -1394,19 +1729,96 @@ export function buildSky(theme, manualGamma = false) {
         uniform float encodeGamma;
         uniform float starOpacity;
         uniform vec3 moonDir;
-        varying vec3 vWorldPosition;
+        uniform float uCloudTime;
+        uniform float uCloudCover;
+        uniform vec3 uCloudLit;
+        uniform vec3 uCloudShadow;
+        uniform float uFlash;
+        varying vec3 vWorldDir;
+
+        float hash21(vec2 p) {
+          p = fract(p * vec2(123.34, 456.21));
+          p += dot(p, p + 45.32);
+          return fract(p.x * p.y);
+        }
+
+        float noise2(vec2 p) {
+          vec2 i = floor(p);
+          vec2 f = fract(p);
+          vec2 u = f * f * (3.0 - 2.0 * f);
+          return mix(
+            mix(hash21(i), hash21(i + vec2(1.0, 0.0)), u.x),
+            mix(hash21(i + vec2(0.0, 1.0)), hash21(i + vec2(1.0, 1.0)), u.x),
+            u.y
+          );
+        }
+
+        float fbm(vec2 p) {
+          float v = 0.0;
+          float a = 0.5;
+          mat2 m = mat2(0.80, 0.60, -0.60, 0.80);
+          for (int i = 0; i < 4; i++) {
+            v += a * noise2(p);
+            p = m * p * 2.05;
+            a *= 0.5;
+          }
+          return v;
+        }
+
         void main() {
-          float h = normalize(vWorldPosition + vec3(0.0, offset, 0.0)).y;
-          float t = pow(max(h, 0.0), exponent);
+          vec3 d = normalize(vWorldDir);
+          float h = clamp(d.y + 0.02, 0.0, 1.0);
+          float t = pow(h, exponent);
           vec3 col = mix(bottomColor, topColor, t);
-          col += bottomColor * exp(-abs(h) * 8.0) * 0.07;
-          float sd = max(dot(normalize(vWorldPosition), sunDir), 0.0);
-          float disc = pow(sd, 1500.0) * 2.4;
-          float halo = pow(sd, 22.0) * 0.22 + pow(sd, 5.0) * 0.05;
-          col += sunColor * (disc + halo) * sunPower * (1.0 - starOpacity * 0.75);
-          float md = max(dot(normalize(vWorldPosition), moonDir), 0.0);
-          float moon = pow(md, 4000.0) * 2.0 + pow(md, 60.0) * 0.12;
-          col += vec3(0.86, 0.91, 1.0) * moon * starOpacity;
+
+          // Rayleigh/Mie horizon haze band
+          float horizonGlow = exp(-abs(d.y) * 9.0);
+          col = mix(col, mix(bottomColor, fogColor, 0.45), horizonGlow * 0.55);
+
+          // Sun disc + warm atmospheric forward scattering
+          float sd = max(dot(d, sunDir), 0.0);
+          float disc = pow(sd, 1600.0) * 2.4;
+          float halo = pow(sd, 24.0) * 0.28 + pow(sd, 5.0) * 0.09;
+          col += sunColor * (disc + halo) * sunPower * (1.0 - starOpacity * 0.8);
+
+          // Single haloed moon at night
+          float md = max(dot(d, normalize(vec3(moonDir.x, max(moonDir.y, 0.22), moonDir.z))), 0.0);
+          float moonDisc = smoothstep(0.9990, 0.9994, md) * 1.45;
+          float moonHalo = pow(md, 90.0) * 0.16;
+          col += vec3(0.86, 0.92, 1.0) * (moonDisc + moonHalo) * starOpacity * (1.0 - smoothstep(0.55, 0.95, uCloudCover) * 0.8);
+
+          // Procedural dual-layer FBM volumetric-style clouds (zero extra draw calls)
+          if (d.y > 0.008) {
+            vec2 uv1 = d.xz / (d.y + 0.12);
+            vec2 drift1 = vec2(uCloudTime * 0.022, uCloudTime * 0.01);
+            float base1 = fbm(uv1 * 0.85 + drift1);
+            float shape1 = fbm(uv1 * 2.0 - drift1 * 0.45 + vec2(3.1, 1.7));
+            float field = base1 * 0.7 + shape1 * 0.3;
+            float lo = 0.49 - (uCloudCover - 0.4) * 0.28;
+            float hi = lo + 0.17;
+            float density = smoothstep(lo, hi, field);
+
+            // Sample offset toward sun for crisp sunlit tops & distinct cool cloud undersides
+            vec2 sunStep = sunDir.xz * 0.13;
+            float baseLit = fbm(uv1 * 0.85 + drift1 + sunStep);
+            float lit = clamp(0.38 + (base1 - baseLit) * 4.2 + pow(sd, 6.0) * 0.42, 0.0, 1.0);
+            vec3 cCol = mix(uCloudShadow, uCloudLit, lit);
+            cCol += sunColor * pow(sd, 10.0) * 0.35 * (1.0 - density * 0.45) * sunPower;
+
+            // High wispy cirrus layer
+            vec2 uv2 = d.xz / (d.y + 0.24);
+            float cirrus = smoothstep(0.47, 0.72, fbm(uv2 * 1.45 + vec2(uCloudTime * 0.008, -uCloudTime * 0.006)));
+            float horizonFade = smoothstep(0.008, 0.09, d.y);
+            col = mix(col, mix(uCloudLit, bottomColor, 0.12), cirrus * 0.34 * horizonFade * (1.0 - starOpacity * 0.65));
+            col = mix(col, cCol, density * 0.96 * horizonFade);
+          }
+
+          // Storm lightning flash illumination
+          col += vec3(0.75, 0.85, 1.0) * uFlash * 0.65;
+
+          // Blend lowest horizon band into fog to eliminate terrain-sky seam
+          col = mix(fogColor, col, smoothstep(-0.04, 0.07, d.y));
+
           vec3 outc = max(col, 0.0);
           outc = mix(outc, pow(min(outc, vec3(1.0)), vec3(0.4545)), encodeGamma);
           gl_FragColor = vec4(outc, 1.0);

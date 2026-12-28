@@ -30,6 +30,15 @@ import {
   surfaceDragFactor,
   driftChargeRate,
 } from './surface.js'
+import {
+  shapeSteerInput,
+  speedPoiseFactor,
+  tireLateralGrip,
+  computeWeightTransfer,
+  computeDriftArc,
+  computeHopOffset,
+  computeSlopePitch,
+} from './driving.js'
 import { sampleSurfaceZone } from './trackFeatures.js'
 
 const UP = new THREE.Vector3(0, 1, 0)
@@ -509,7 +518,15 @@ export class Vehicle {
     this.drifting = false
     this.driftCharge = 0
     this.driftTier = 0
+    this.driftDir = 0
     this.driftJustBoosted = false
+    this.hopTimer = 0
+    this.hopOffset = 0
+    this.weightBias = 0
+    this.longAccel = 0
+    this.latAccel = 0
+    this.slopePitch = 0
+    this.prevSpeed = 0
     this.draft = 0
     this.drafting = false
     this.onCurb = false
@@ -596,7 +613,15 @@ export class Vehicle {
     this.fallingOut = false
     this.driftCharge = 0
     this.driftTier = 0
+    this.driftDir = 0
     this.driftJustBoosted = false
+    this.hopTimer = 0
+    this.hopOffset = 0
+    this.weightBias = 0
+    this.longAccel = 0
+    this.latAccel = 0
+    this.slopePitch = 0
+    this.prevSpeed = 0
     this.draft = 0
     this.drafting = false
     this.onCurb = false
@@ -656,6 +681,14 @@ export class Vehicle {
     this.drifting = false
     this.driftCharge = 0
     this.driftTier = 0
+    this.driftDir = 0
+    this.hopTimer = 0
+    this.hopOffset = 0
+    this.weightBias = 0
+    this.longAccel = 0
+    this.latAccel = 0
+    this.slopePitch = 0
+    this.prevSpeed = 0
     this.draft = 0
     this.drafting = false
     this.prevSkidL = null
@@ -742,11 +775,18 @@ export class Vehicle {
       this.drifting = false
       this.driftCharge = 0
       this.driftTier = 0
+      this.driftDir = 0
+      this.hopTimer = 0
+      this.hopOffset = 0
+      this.weightBias = 0
     } else if (this.fallingOut) {
       // Falling off an elevated track edge — minimal air control until hitting below & respawning
       this.drifting = false
       this.driftCharge = 0
       this.driftTier = 0
+      this.driftDir = 0
+      this.hopTimer = 0
+      this.hopOffset = 0
       this.speed *= Math.max(0, 1 - 0.4 * dt)
       this.slip *= Math.max(0, 1 - 1.5 * dt)
     } else if (this.spin > 0) {
@@ -756,11 +796,15 @@ export class Vehicle {
       this.drifting = false
       this.driftCharge = 0
       this.driftTier = 0
+      this.driftDir = 0
+      this.hopTimer = 0
+      this.hopOffset = 0
     } else {
       if (effectiveThrottle > 0) {
         const speedRatio = clamp(Math.abs(this.speed) / Math.max(1, this.stats.maxSpeed * cond.speed), 0, 1)
-        const launch = 1.35 - speedRatio * 0.45
-        this.speed += this.stats.accel * cond.accel * effectiveThrottle * dt * launch * (boosting ? 1.85 : 1) * gripMul * draftAccelMul
+        const launch = 1.38 - speedRatio * 0.46
+        const squatTraction = this.weightBias < 0 ? 1 + -this.weightBias * 0.08 : 1
+        this.speed += this.stats.accel * cond.accel * effectiveThrottle * dt * launch * (boosting ? 1.85 : 1) * gripMul * draftAccelMul * squatTraction
       }
       if (brake > 0) {
         if (this.speed > 0.3) this.speed -= this.stats.brake * drv.brakeMul * cond.brake * 28 * brake * dt
@@ -774,50 +818,94 @@ export class Vehicle {
       this.avgSpeed = lerp(this.avgSpeed, this.speed, clamp(dt * 0.25, 0, 1))
     }
 
-    // Crisp, progressive speed-sensitive arcade steering with proper reverse sign
+    // Longitudinal acceleration & quasi-static weight transfer (front bite on brake/lift, rear squat on throttle)
+    const rawAccel = dt > 0.0001 ? (this.speed - this.prevSpeed) / dt : 0
+    this.longAccel = lerp(this.longAccel, clamp(rawAccel, -40, 40), clamp(dt * 12, 0, 1))
+    this.prevSpeed = this.speed
+    this.weightBias = computeWeightTransfer(this.weightBias, this.longAccel, dt)
+
+    // S-curve speed-sensitive arcade steering with trail-braking front bite
     const speedAbs = Math.abs(this.speed)
     const speedNorm = clamp(speedAbs / Math.max(1, this.stats.maxSpeed * cond.speed), 0, 1.2)
-    const lowSpeedGrip = clamp(speedAbs / 3.0, 0, 1)
-    const highSpeedPoise = lerp(1.12, 0.78, clamp(speedNorm, 0, 1))
-    const curvedInput = Math.sign(steerInput) * Math.pow(Math.abs(steerInput), 1.08)
-    const steerRate = Math.abs(curvedInput) > Math.abs(this.steer) ? 22 : 28
+    const lowSpeedGrip = clamp(speedAbs / 2.8, 0, 1)
+    const highSpeedPoise = speedPoiseFactor(speedNorm)
+    const curvedInput = shapeSteerInput(steerInput)
+    const steerRate = Math.abs(curvedInput) > Math.abs(this.steer) ? 20 : 28
     this.steer = lerp(this.steer, curvedInput, 1 - Math.exp(-dt * steerRate))
     const dirSign = this.speed >= -0.2 ? 1 : -1
-    const curbGrip = this.onCurb ? 1.04 : 1
-    const turn = this.steer * this.stats.handling * cond.grip * 2.02 * lowSpeedGrip * highSpeedPoise * curbGrip * dirSign
+    const curbGrip = this.onCurb ? 1.05 : 1
+    // Front load transfer sharpens turn-in when trail-braking or lifting off into a corner.
+    const trailBite = 1 + clamp(this.weightBias, 0, 1) * 0.2
+    const slipPenalty = this.drifting ? 1 : 1 - clamp(Math.abs(this.slip) / 14, 0, 0.2)
+    const turn = this.steer * this.stats.handling * cond.grip * 2.04 * lowSpeedGrip * highSpeedPoise * curbGrip * trailBite * slipPenalty * dirSign
     if (!this.fallingOut) {
       this.heading += turn * dt
     }
 
-    // Controlled drift with 3-tier mini-turbo charge (Blue / Orange / Purple).
-    // Charge requires genuine steering & slip so straight-line Shift-holding cannot farm boosts.
+    // Locked-arc drift with initiation micro-hop and 3-tier mini-turbo (Blue / Orange / Purple).
+    // Charge requires active steering into the committed turn so straight-line Shift cannot farm boosts.
     const wasDrifting = this.drifting
     this.drifting = drift && speedAbs > 10 && !this.fallingOut && !this.airborne && this.spin <= 0
+    if (this.hopTimer > 0) this.hopTimer = Math.max(0, this.hopTimer - dt)
+    this.hopOffset = computeHopOffset(this.hopTimer, 0.14, 0.22)
+
     if (this.drifting) {
-      const curveAhead = Math.max(track.curvatureAt(this.idx + 4), track.curvatureAt(this.idx + 12) * 0.85)
-      const chargeGain = driftChargeRate(this.steer, this.slip, curveAhead, speedAbs) * cond.driftCharge * drv.driftChargeMul
-      if (chargeGain > 0) {
-        this.driftCharge = Math.min(2.0, this.driftCharge + dt * chargeGain)
-      } else {
-        this.driftCharge = Math.max(0, this.driftCharge - dt * 0.35)
+      if (!wasDrifting) {
+        this.hopTimer = 0.14
+        if (Math.abs(steerInput) >= 0.16) this.driftDir = Math.sign(steerInput)
+        else this.driftDir = 0
+      } else if (this.driftDir === 0 && Math.abs(steerInput) >= 0.22) {
+        this.driftDir = Math.sign(steerInput)
       }
-      this.driftTier = this.driftCharge >= 1.5 ? 3 : this.driftCharge >= 0.95 ? 2 : this.driftCharge >= 0.45 ? 1 : 0
-      this.slip += this.steer * speedAbs * 0.98 * dt
-      this.heading += this.steer * this.stats.handling * cond.grip * 0.56 * dirSign * dt
-      this.speed *= Math.max(0, 1 - 0.1 * dt)
+
+      if (this.driftDir !== 0) {
+        const arc = computeDriftArc(this.driftDir, this.steer)
+        const curveAhead = Math.max(track.curvatureAt(this.idx + 4), track.curvatureAt(this.idx + 12) * 0.85)
+        const chargeGain = driftChargeRate(arc.chargeSteer, this.slip, curveAhead, speedAbs) * cond.driftCharge * drv.driftChargeMul
+        if (chargeGain > 0) {
+          this.driftCharge = Math.min(2.0, this.driftCharge + dt * chargeGain)
+        } else {
+          this.driftCharge = Math.max(0, this.driftCharge - dt * 0.35)
+        }
+        this.driftTier = this.driftCharge >= 1.5 ? 3 : this.driftCharge >= 0.95 ? 2 : this.driftCharge >= 0.45 ? 1 : 0
+
+        // Soft-saturating lateral slide along locked drift arc (counter-steer widens smoothly)
+        const slideTarget = this.driftDir * clamp(speedAbs * 0.18 * arc.arcFactor, 0, 9.8)
+        const gripPull = tireLateralGrip(slideTarget - this.slip, cond.grip)
+        this.slip += gripPull * 3.8 * dt
+        this.heading += this.driftDir * arc.arcFactor * this.stats.handling * cond.grip * 0.88 * dirSign * dt
+        // Arcade momentum preservation: committed drifts carry corner speed!
+        this.speed *= Math.max(0, 1 - 0.055 * dt)
+      } else {
+        // Holding Shift straight with no steering: zero charge and gentle decay.
+        this.driftCharge = Math.max(0, this.driftCharge - dt * 0.45)
+        this.driftTier = this.driftCharge >= 1.5 ? 3 : this.driftCharge >= 0.95 ? 2 : this.driftCharge >= 0.45 ? 1 : 0
+      }
     } else {
       if (wasDrifting && this.driftCharge >= 0.45 && this.spin <= 0 && !this.fallingOut) {
-        const miniDur = (this.driftCharge >= 1.5 ? 1.65 : this.driftCharge >= 0.95 ? 1.15 : 0.7) * drv.boostDurationMul
+        const tier = this.driftCharge >= 1.5 ? 3 : this.driftCharge >= 0.95 ? 2 : 1
+        const miniDur = (tier === 3 ? 1.7 : tier === 2 ? 1.18 : 0.72) * drv.boostDurationMul
+        const exitPunch = tier === 3 ? 4.2 : tier === 2 ? 2.8 : 1.6
         this.boost = Math.max(this.boost, miniDur)
+        this.speed = Math.min(this.speed + exitPunch, this.stats.maxSpeed * 1.32 * this.boostPower * cond.speed)
         this.driftJustBoosted = true
       }
       this.driftCharge = 0
       this.driftTier = 0
+      this.driftDir = 0
+
+      // Trail-braking natural micro-slip for Forza/Ridge Racer corner feel without Shift.
+      if (brake > 0.25 && Math.abs(this.steer) > 0.3 && speedAbs > 14 && !this.fallingOut && !this.airborne && this.spin <= 0) {
+        this.slip += this.steer * speedAbs * 0.38 * dt
+      }
     }
+    const maxSlip = clamp(speedAbs * 0.24, 4.8, 10.5)
     const counterSteer = Math.sign(this.steer) !== 0 && Math.sign(this.steer) !== Math.sign(this.slip)
-    const slipDamp = (this.drifting ? (counterSteer ? 5.2 : 3.1) : 8.5) * cond.slideDamp
-    this.slip *= Math.exp(-slipDamp * dt)
-    this.slip = clamp(this.slip, -6.0, 6.0)
+    const rearStabilize = this.weightBias < 0 ? 1 + -this.weightBias * 0.16 : 1 - this.weightBias * 0.14
+    const slipDamp = (this.drifting ? (counterSteer ? 5.6 : 2.9) : counterSteer ? 10.5 : 8.8) * cond.slideDamp * rearStabilize
+    this.slip *= Math.exp(-Math.max(1.2, slipDamp) * dt)
+    this.slip = clamp(this.slip, -maxSlip, maxSlip)
+    this.latAccel = lerp(this.latAccel, clamp(turn * speedAbs * 0.18 + this.slip * 0.8, -18, 18), clamp(dt * 10, 0, 1))
 
     // Move horizontally
     const sh = Math.sin(this.heading)
@@ -834,7 +922,7 @@ export class Vehicle {
     if (Math.abs(lat) <= roadEdge && !this.fallingOut) {
       // On asphalt or visible curb
       if (this.pos.y > roadY + 0.15) {
-        this.vy -= 30 * dt
+        this.vy -= 38 * dt
         this.pos.y += this.vy * dt
         this.airborne = true
         if (this.pos.y <= roadY) {
@@ -843,10 +931,16 @@ export class Vehicle {
           this.airborne = false
         }
       } else {
-        this.pos.y = lerp(this.pos.y, roadY, clamp(dt * 18, 0, 1))
+        this.pos.y = lerp(this.pos.y, roadY, clamp(dt * 20, 0, 1))
         this.vy = 0
         this.airborne = false
       }
+      // Track gradient pitch so chassis naturally hugs uphill climbs and crest drops.
+      const spanSteps = 6
+      const yA = track.centers[(this.idx + spanSteps) % track.N].y
+      const yB = track.centers[(this.idx - spanSteps + track.N) % track.N].y
+      const spanM = (track.length * spanSteps * 2) / track.N
+      this.slopePitch = lerp(this.slopePitch, computeSlopePitch(yA, yB, spanM), clamp(dt * 9, 0, 1))
     } else {
       // Off the visible road edge!
       const dropHeight = roadY - groundY
@@ -903,7 +997,10 @@ export class Vehicle {
     this.mesh.position.copy(this.pos)
     if (this.spin > 0) this.spinVisual += dt * 14
 
-    const yaw = this.heading + (this.drifting ? this.steer * 0.28 : 0) + (this.spin > 0 ? this.spinVisual : 0)
+    const yaw =
+      this.heading +
+      (this.drifting && this.driftDir !== 0 ? this.driftDir * 0.24 + this.steer * 0.12 : 0) +
+      (this.spin > 0 ? this.spinVisual : 0)
     this.mesh.rotation.y = yaw
 
     this.wheelSpin += this.speed * dt * 2.4
@@ -913,12 +1010,14 @@ export class Vehicle {
     const speedRatio = clamp(Math.abs(this.speed) / this.stats.maxSpeed, 0, 1)
     const bob = this.airborne ? 0 : Math.sin(time * 13 + this.bobSeed) * 0.02 * speedRatio
     const fallPitch = this.fallingOut ? clamp(-this.vy * 0.035, 0, 0.55) : 0
-    p.body.position.y = bob
-    // dt-based exponential smoothing so suspension pitch/roll is frame-rate independent
+    p.body.position.y = bob + (this.hopOffset || 0)
+    // dt-based exponential smoothing driven by real longitudinal weight transfer, lateral G & hill slope
     const pitchAlpha = 1 - Math.exp(-dt * 10.5)
     const rollAlpha = 1 - Math.exp(-dt * 9.0)
-    p.body.rotation.x = lerp(p.body.rotation.x, fallPitch - (this.lastThrottle || 0) * 0.022 + (this.lastBrake || 0) * 0.03, pitchAlpha)
-    p.body.rotation.z = lerp(p.body.rotation.z, -this.steer * speedRatio * 0.09 - this.slip * 0.012, rollAlpha)
+    const targetPitch = fallPitch - (this.fallingOut ? 0 : this.slopePitch) + this.weightBias * 0.048
+    const targetRoll = -clamp(this.latAccel * 0.0085, -0.14, 0.14) - this.slip * 0.01
+    p.body.rotation.x = lerp(p.body.rotation.x, targetPitch, pitchAlpha)
+    p.body.rotation.z = lerp(p.body.rotation.z, targetRoll, rollAlpha)
 
     // Brief respawn blink feedback
     if (this.respawnFlash > 0) {

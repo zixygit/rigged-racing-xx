@@ -162,13 +162,27 @@ export class Nature {
     this.wind = { uTime: { value: 0 }, uWind: { value: 1 } }
     this.birds = []
     this.butterflies = []
+    this.ambientParticles = null
+    this.ambientMat = null
+    this.ambientData = null
+    this.torchLights = []
     this.density = clamp(this.q.particles ?? 1, 0.35, 1.5)
     this.rng = mulberry32(9001 + String(track.def.id).length * 613 + (theme.prop || '').length * 97)
+  }
+
+  groundAt(x, z) {
+    return typeof this.track.terrainHeightAt === 'function' ? this.track.terrainHeightAt(x, z) : this.groundY
+  }
+
+  isDrySpot(y) {
+    return !this.track.isOceanTheme || y >= -1.05
   }
 
   build() {
     this.buildTrees()
     this.buildGroundCover()
+    this.buildThemeProps()
+    this.buildAmbientParticles()
     this.buildBirdsAndButterflies()
     return this.group
   }
@@ -191,7 +205,9 @@ export class Nature {
       const p = new THREE.Vector3(Math.cos(a) * r, 0, Math.sin(a) * r)
       if (Math.abs(p.x) > 540 || Math.abs(p.z) > 540) continue
       if (!this.clearOfRoad(p, margin)) continue
-      p.y = this.groundY + (rng() - 0.5) * 0.12
+      const y = this.groundAt(p.x, p.z)
+      if (!this.isDrySpot(y)) continue
+      p.y = y + (rng() - 0.5) * 0.1
       out.push(p)
     }
     return out
@@ -208,7 +224,9 @@ export class Nature {
         const p = this.track.samplePos(i, lat)
         if (Math.abs(p.x) > 540 || Math.abs(p.z) > 540) continue
         if (!this.clearOfRoad(p, margin)) continue
-        p.y = this.groundY + (rng() - 0.5) * 0.15
+        const y = this.groundAt(p.x, p.z)
+        if (!this.isDrySpot(y)) continue
+        p.y = y + (rng() - 0.5) * 0.12
         out.push(p)
       }
     }
@@ -254,7 +272,7 @@ export class Nature {
       this.plant(kind, p, scale, rng, L, palette, trunkTint)
       const shade = 2.6 + rng() * 2.6 * scale
       L.shadow.push({
-        m: eulerM(new THREE.Vector3(p.x, this.groundY + 0.03, p.z), -Math.PI / 2, 0, 0, shade, shade, 1),
+        m: eulerM(new THREE.Vector3(p.x, p.y + 0.04, p.z), -Math.PI / 2, 0, 0, shade, shade, 1),
       })
     }
 
@@ -294,7 +312,7 @@ export class Nature {
     const needleMat = addWind(
       new THREE.MeshStandardMaterial({
         map: needleTex,
-        alphaTest: 0.4,
+        alphaTest: 0.24,
         side: THREE.DoubleSide,
         roughness: 0.8,
         metalness: 0,
@@ -306,7 +324,7 @@ export class Nature {
     const frondMat = addWind(
       new THREE.MeshStandardMaterial({
         map: frondTex,
-        alphaTest: 0.4,
+        alphaTest: 0.24,
         side: THREE.DoubleSide,
         roughness: 0.7,
         metalness: 0,
@@ -413,24 +431,29 @@ export class Nature {
     if (kind === 'fir') {
       const h = (6 + rng() * 5.5) * s
       const r = (0.24 + h * 0.02) * 1.1
-      L.trunk.push({ m: eulerM(base, (rng() - 0.5) * 0.04, rng() * 6.28, 0, r / 0.6, h, r / 0.6), c: bark() })
-      const whorls = 7 + Math.floor(rng() * 3)
+      const rx = (rng() - 0.5) * 0.04
+      const ry = rng() * 6.28
+      const sx = r / 0.6
+      L.trunk.push({ m: eulerM(base, rx, ry, 0, sx, h, sx), c: bark() })
+      const tEuler = new THREE.Euler(rx, ry, 0)
+      const whorls = 8 + Math.floor(rng() * 3)
       const top = h * 0.98
-      const bottom = h * 0.18
+      const bottom = h * 0.16
       for (let w = 0; w < whorls; w++) {
         const t = w / (whorls - 1)
         const y = bottom + (top - bottom) * t
-        const rad = (1 - t) * h * 0.3 + 0.4
-        const n = 3 + Math.floor(rng() * 3)
+        const spine = new THREE.Vector3(0.05 * sx * t * t, y, 0).applyEuler(tEuler).add(base)
+        const rad = (1 - t) * h * 0.28 + 0.35
+        const n = 5 + Math.floor(rng() * 3)
         for (let i = 0; i < n; i++) {
-          const a = rng() * 6.28 + w
-          const size = (1.15 + rng() * 0.9) * s * (1 - t * 0.45) * 1.5
+          const a = (i / n) * 6.28 + w * 0.7 + (rng() - 0.5) * 0.35
+          const size = (1.35 + rng() * 0.9) * s * (1 - t * 0.42) * 1.55
           L.needle.push({
             m: eulerM(
-              new THREE.Vector3(base.x + Math.cos(a) * rad, base.y + y, base.z + Math.sin(a) * rad),
-              (rng() - 0.5) * 0.6,
+              new THREE.Vector3(spine.x + Math.cos(a) * rad, spine.y, spine.z + Math.sin(a) * rad),
+              (rng() - 0.5) * 0.55,
               rng() * 6.28,
-              (rng() - 0.5) * 0.4,
+              (rng() - 0.5) * 0.35,
               size,
               size,
               size
@@ -439,10 +462,11 @@ export class Nature {
           })
         }
       }
-      // Tip.
-      const tipSize = 1.3 * s
+      // Tip locked onto the bent trunk apex.
+      const tipPos = new THREE.Vector3(0.05 * sx, h, 0).applyEuler(tEuler).add(base)
+      const tipSize = 1.4 * s
       L.needle.push({
-        m: eulerM(new THREE.Vector3(base.x, base.y + h, base.z), 0, rng() * 6.28, 0, tipSize, tipSize * 1.3, tipSize),
+        m: eulerM(tipPos, 0, rng() * 6.28, 0, tipSize, tipSize * 1.35, tipSize),
         c: this.leafColor(rng, palette),
       })
       return
@@ -451,12 +475,14 @@ export class Nature {
     if (kind === 'palm') {
       const h = (3.9 + rng() * 3.4) * s
       const r = (0.27 + h * 0.018) * 1.2
-      const lean = (rng() - 0.5) * 0.4
-      L.trunk.push({ m: eulerM(base, lean * 0.7, rng() * 6.28, lean, r / 0.6, h, r / 0.6), c: bark() })
-      const topX = base.x + Math.sin(lean) * h * 0.5
-      const topZ = base.z + Math.cos(lean) * h * 0.06
-      const top = new THREE.Vector3(topX, base.y + h, topZ)
-      const n = 13 + Math.floor(rng() * 5)
+      const lean = (rng() - 0.5) * 0.36
+      const ry = rng() * 6.28
+      const sx = r / 0.6
+      const tEuler = new THREE.Euler(lean * 0.7, ry, lean)
+      L.trunk.push({ m: eulerM(base, tEuler.x, tEuler.y, tEuler.z, sx, h, sx), c: bark() })
+      // Match trunkGeometry's exact local top (bend at y=1 is 0.05) in world space.
+      const top = new THREE.Vector3(0.05 * sx, h, 0).applyEuler(tEuler).add(base)
+      const n = 14 + Math.floor(rng() * 5)
       for (let i = 0; i < n; i++) {
         const a = (i / n) * Math.PI * 2 + rng() * 0.35
         const tilt = 1.25 + rng() * 0.85
@@ -610,10 +636,14 @@ export class Nature {
       for (let i = 0; i < perPoint; i++) {
         const a = rng() * 6.28
         const rr = rng() * 2.6
+        const gx = p.x + Math.cos(a) * rr
+        const gz = p.z + Math.sin(a) * rr
+        const gy = this.groundAt(gx, gz)
+        if (!this.isDrySpot(gy)) continue
         const size = 0.45 + rng() * 0.85
         grass.push({
           m: eulerM(
-            new THREE.Vector3(p.x + Math.cos(a) * rr, this.groundY, p.z + Math.sin(a) * rr),
+            new THREE.Vector3(gx, gy, gz),
             0,
             rng() * 6.28,
             0,
@@ -658,7 +688,7 @@ export class Nature {
           .setFromEuler(new THREE.Euler(tilt, 0, 0))
           .premultiply(new THREE.Quaternion().setFromEuler(new THREE.Euler(0, a, 0)))
         ferns.push({
-          m: mat(new THREE.Vector3(p.x, this.groundY, p.z), q, new THREE.Vector3(0.6 + rng() * 0.5, 0.7 + rng() * 0.8, 1)),
+          m: mat(new THREE.Vector3(p.x, p.y, p.z), q, new THREE.Vector3(0.6 + rng() * 0.5, 0.7 + rng() * 0.8, 1)),
           c: this.leafColor(rng, palette, 0.1, 0.16),
         })
       }
@@ -673,10 +703,14 @@ export class Nature {
       for (let i = 0; i < n; i++) {
         const a = rng() * 6.28
         const rr = rng() * 2.4
+        const fx = p.x + Math.cos(a) * rr
+        const fz = p.z + Math.sin(a) * rr
+        const fy = this.groundAt(fx, fz)
+        if (!this.isDrySpot(fy)) continue
         const size = 0.3 + rng() * 0.3
         flowers.push({
           m: eulerM(
-            new THREE.Vector3(p.x + Math.cos(a) * rr, this.groundY, p.z + Math.sin(a) * rr),
+            new THREE.Vector3(fx, fy, fz),
             0,
             rng() * 6.28,
             0,
@@ -690,20 +724,24 @@ export class Nature {
     }
     this.addInstanced(flowers, crossedPlanes(1, 1), flowerMat, { cast: false })
 
-    // Bushes: layered leaf clusters on the ground.
+    // Bushes: layered leaf clusters on the ground (scale kept independent of quality density).
     const bushes = []
     const bushSpots = this.corridor(4, 1.5, 16, 0.7)
     const outerBush = this.scatter(Math.round(150 * this.density), { minR: 20, maxR: 380, margin: 5 })
     for (const p of bushSpots.concat(outerBush)) {
       const lobes = 2 + Math.floor(rng() * 4)
-      const size0 = (0.8 + rng() * 1.1) * this.density * 0.8 + 0.5
+      const size0 = 0.85 + rng() * 1.15
       for (let k = 0; k < lobes; k++) {
         const a = rng() * 6.28
         const rr = rng() * 0.9
+        const bx = p.x + Math.cos(a) * rr
+        const bz = p.z + Math.sin(a) * rr
+        const by = this.groundAt(bx, bz)
+        if (!this.isDrySpot(by)) continue
         const size = size0 * (0.7 + rng() * 0.6)
         bushes.push({
           m: eulerM(
-            new THREE.Vector3(p.x + Math.cos(a) * rr, this.groundY + size * 0.35, p.z + Math.sin(a) * rr),
+            new THREE.Vector3(bx, by + size * 0.35, bz),
             (rng() - 0.5) * 0.4,
             rng() * 6.28,
             (rng() - 0.5) * 0.3,
@@ -741,7 +779,7 @@ export class Nature {
       const s = 0.5 + Math.pow(rng(), 2) * 3.4
       rocks.push({
         m: eulerM(
-          new THREE.Vector3(p.x, this.groundY + s * 0.25, p.z),
+          new THREE.Vector3(p.x, p.y + s * 0.22, p.z),
           rng() * 0.5,
           rng() * 6.28,
           rng() * 0.5,
@@ -760,7 +798,7 @@ export class Nature {
       const s = 0.25 + rng() * 0.4
       leafLitter.push({
         m: eulerM(
-          new THREE.Vector3(p.x, this.groundY + 0.03, p.z),
+          new THREE.Vector3(p.x, p.y + 0.04, p.z),
           -Math.PI / 2 + (rng() - 0.5) * 0.15,
           rng() * 6.28,
           0,
@@ -801,6 +839,141 @@ export class Nature {
     return mesh
   }
 
+  /* --------------------------------------------------------- theme props */
+
+  buildThemeProps() {
+    const rng = this.rng
+    const th = this.track.def.theme
+    const spots = this.corridor(42, 4.5, 11.5, 0.72)
+    if (!spots.length) return
+
+    if (th === 'beach') {
+      const poleList = []
+      const canopyList = []
+      const torchPosts = []
+      const flameList = []
+      const umbrellaCols = [0xff5a3d, 0xffd166, 0x2ec4b6, 0x4cc9f0, 0xffffff]
+      spots.forEach((p, i) => {
+        if (i % 2 === 0) {
+          poleList.push({ m: eulerM(new THREE.Vector3(p.x, p.y + 1.5, p.z), 0, 0, 0.08, 0.12, 3.0, 0.12), c: 0xd4b483 })
+          canopyList.push({
+            m: eulerM(new THREE.Vector3(p.x - 0.12, p.y + 3.05, p.z), 0, rng() * 6.28, 0.08, 2.35, 0.95, 2.35),
+            c: umbrellaCols[Math.floor(rng() * umbrellaCols.length)],
+          })
+        } else {
+          torchPosts.push({ m: eulerM(new THREE.Vector3(p.x, p.y + 1.25, p.z), 0, 0, 0, 0.16, 2.5, 0.16), c: 0x6b4528 })
+          flameList.push({ m: eulerM(new THREE.Vector3(p.x, p.y + 2.68, p.z), 0, 0, 0, 0.24, 0.42, 0.24), c: 0xffaa33 })
+        }
+      })
+      this.addInstanced(poleList, new THREE.CylinderGeometry(0.5, 0.5, 1, 6), new THREE.MeshStandardMaterial({ roughness: 0.85 }))
+      this.addInstanced(canopyList, new THREE.ConeGeometry(1, 1, 8), new THREE.MeshStandardMaterial({ roughness: 0.72, side: THREE.DoubleSide }))
+      this.addInstanced(torchPosts, new THREE.CylinderGeometry(0.65, 0.45, 1, 6), new THREE.MeshStandardMaterial({ roughness: 0.9 }))
+      const flameMat = new THREE.MeshBasicMaterial({ color: 0xffb347 })
+      const flameMesh = this.addInstanced(flameList, new THREE.ConeGeometry(0.8, 1, 6), flameMat, { cast: false, receive: false })
+      if (flameMesh) this.torchLights.push(flameMesh)
+    } else if (th === 'alpine') {
+      const poles = []
+      const flags = []
+      spots.forEach((p, i) => {
+        const col = i % 2 === 0 ? 0xe03b3b : 0x2a7de1
+        poles.push({ m: eulerM(new THREE.Vector3(p.x, p.y + 1.45, p.z), 0, 0, 0, 0.12, 2.9, 0.12), c: col })
+        flags.push({ m: eulerM(new THREE.Vector3(p.x + 0.35, p.y + 2.55, p.z), 0, rng() * 0.4, 0, 0.72, 0.46, 0.05), c: col })
+      })
+      this.addInstanced(poles, new THREE.CylinderGeometry(0.5, 0.5, 1, 6), new THREE.MeshStandardMaterial({ roughness: 0.5 }))
+      this.addInstanced(flags, new THREE.BoxGeometry(1, 1, 1), new THREE.MeshStandardMaterial({ roughness: 0.6 }))
+    } else if (th === 'volcano') {
+      const spires = []
+      const embers = []
+      spots.forEach((p) => {
+        const h = 2.6 + rng() * 3.8
+        spires.push({ m: eulerM(new THREE.Vector3(p.x, p.y + h * 0.45, p.z), (rng() - 0.5) * 0.25, rng() * 6.28, (rng() - 0.5) * 0.25, 0.9 + rng() * 0.6, h, 0.9 + rng() * 0.6), c: 0x2c2426 })
+        if (rng() > 0.45) {
+          embers.push({ m: eulerM(new THREE.Vector3(p.x, p.y + h * 0.85, p.z), 0, rng() * 6.28, 0, 0.42, 0.65, 0.42), c: 0xff5a1f })
+        }
+      })
+      this.addInstanced(spires, new THREE.ConeGeometry(1, 1, 5), new THREE.MeshStandardMaterial({ roughness: 0.85, metalness: 0.12 }))
+      const emberMesh = this.addInstanced(embers, new THREE.OctahedronGeometry(0.8, 0), new THREE.MeshBasicMaterial({ color: 0xff6e24 }), { cast: false, receive: false })
+      if (emberMesh) this.torchLights.push(emberMesh)
+    } else if (th === 'desert') {
+      const stones = []
+      spots.forEach((p) => {
+        const s = 1.0 + rng() * 1.4
+        stones.push({ m: eulerM(new THREE.Vector3(p.x, p.y + s * 0.7, p.z), 0, rng() * 6.28, 0, s * 0.8, s * 1.4, s * 0.5), c: 0xc58d58 })
+        stones.push({ m: eulerM(new THREE.Vector3(p.x + 0.1, p.y + s * 1.55, p.z), 0.08, rng() * 6.28, 0.05, s * 0.55, s * 0.7, s * 0.45), c: 0xd69f68 })
+      })
+      this.addInstanced(stones, new THREE.BoxGeometry(1, 1, 1), new THREE.MeshStandardMaterial({ roughness: 0.95 }))
+    } else {
+      // jungle mossy lanterns / ruin pillars
+      const pillars = []
+      const glow = []
+      spots.forEach((p) => {
+        pillars.push({ m: eulerM(new THREE.Vector3(p.x, p.y + 1.15, p.z), 0, rng() * 6.28, 0, 0.65, 2.3, 0.65), c: 0x5c6956 })
+        glow.push({ m: eulerM(new THREE.Vector3(p.x, p.y + 2.45, p.z), 0, 0, 0, 0.36, 0.36, 0.36), c: 0xffdf7e })
+      })
+      this.addInstanced(pillars, new THREE.BoxGeometry(1, 1, 1), new THREE.MeshStandardMaterial({ roughness: 0.95 }))
+      const lanternMesh = this.addInstanced(glow, new THREE.OctahedronGeometry(0.9, 0), new THREE.MeshBasicMaterial({ color: 0xffe08a }), { cast: false, receive: false })
+      if (lanternMesh) this.torchLights.push(lanternMesh)
+    }
+  }
+
+  /* --------------------------------------------------- ambient particles */
+
+  buildAmbientParticles() {
+    const th = this.track.def.theme
+    const count = Math.round((th === 'alpine' ? 420 : th === 'volcano' ? 280 : 180) * clamp(this.density, 0.4, 1.35))
+    const pos = new Float32Array(count * 3)
+    const rng = this.rng
+    const data = []
+    for (let i = 0; i < count; i++) {
+      const x = (rng() - 0.5) * 90
+      const y = rng() * 24
+      const z = (rng() - 0.5) * 90
+      pos[i * 3] = x
+      pos[i * 3 + 1] = y
+      pos[i * 3 + 2] = z
+      data.push({ x, y, z, phase: rng() * 6.28, speed: 0.6 + rng() * 1.1 })
+    }
+    const geo = new THREE.BufferGeometry()
+    geo.setAttribute('position', new THREE.BufferAttribute(pos, 3))
+    const palette = {
+      beach: { color: 0xfff5dc, size: 0.16, opacity: 0.22 },
+      jungle: { color: 0xffe875, size: 0.24, opacity: 0.55 },
+      volcano: { color: 0xff7020, size: 0.26, opacity: 0.85 },
+      desert: { color: 0xf2d194, size: 0.2, opacity: 0.36 },
+      alpine: { color: 0xf4faff, size: 0.18, opacity: 0.72 },
+    }
+    const p = palette[th] || palette.beach
+    // Soft radial sprite texture so particles never render as harsh square quads near the camera.
+    const spriteCanvas = document.createElement('canvas')
+    spriteCanvas.width = 64
+    spriteCanvas.height = 64
+    const sg = spriteCanvas.getContext('2d')
+    const grad = sg.createRadialGradient(32, 32, 2, 32, 32, 30)
+    grad.addColorStop(0, 'rgba(255,255,255,1)')
+    grad.addColorStop(0.45, 'rgba(255,255,255,0.65)')
+    grad.addColorStop(1, 'rgba(255,255,255,0)')
+    sg.fillStyle = grad
+    sg.fillRect(0, 0, 64, 64)
+    const spriteTex = new THREE.CanvasTexture(spriteCanvas)
+    const mat = new THREE.PointsMaterial({
+      color: p.color,
+      map: spriteTex,
+      alphaTest: 0.04,
+      size: p.size,
+      transparent: true,
+      opacity: p.opacity,
+      depthWrite: false,
+      blending: th === 'volcano' || th === 'jungle' ? THREE.AdditiveBlending : THREE.NormalBlending,
+    })
+    const pts = new THREE.Points(geo, mat)
+    pts.frustumCulled = false
+    this.ambientParticles = pts
+    this.ambientMat = mat
+    this.ambientData = data
+    this.ambientBaseOpacity = p.opacity
+    this.group.add(pts)
+  }
+
   /* --------------------------------------------------------- wildlife */
 
   buildBirdsAndButterflies() {
@@ -837,42 +1010,85 @@ export class Nature {
       })
     }
 
-    const flutterMat = new THREE.MeshStandardMaterial({
-      color: 0xffd166,
-      emissive: 0x442200,
-      emissiveIntensity: 0.4,
-      roughness: 0.6,
-      side: THREE.DoubleSide,
-    })
+    const flutterPalette = [0xffd166, 0xff8ad1, 0x9be0ff]
+    const flutterMats = flutterPalette.map(
+      (col) =>
+        new THREE.MeshStandardMaterial({
+          color: col,
+          emissive: col,
+          emissiveIntensity: 0.22,
+          roughness: 0.6,
+          side: THREE.DoubleSide,
+        })
+    )
     const wing = new THREE.PlaneGeometry(0.22, 0.16)
     wing.translate(0.11, 0, 0)
     const count = 10 + Math.floor(rng() * 8)
     for (let i = 0; i < count; i++) {
       const g = new THREE.Group()
-      const wl = new THREE.Mesh(wing, flutterMat)
+      const matB = flutterMats[i % flutterMats.length]
+      const wl = new THREE.Mesh(wing, matB)
       wl.rotation.y = Math.PI
-      const wr = new THREE.Mesh(wing, flutterMat)
+      const wr = new THREE.Mesh(wing, matB)
       g.add(wl, wr)
       const a = rng() * 6.28
       const r = 20 + rng() * 90
+      const bx = Math.cos(a) * r
+      const bz = Math.sin(a) * r
+      const by = Math.max(-0.2, this.groundAt(bx, bz))
       this.group.add(g)
       this.butterflies.push({
         mesh: g,
         wl,
         wr,
-        base: new THREE.Vector3(Math.cos(a) * r, this.groundY + 0.8 + rng() * 1.6, Math.sin(a) * r),
+        base: new THREE.Vector3(bx, by + 1.0 + rng() * 1.6, bz),
         phase: rng() * 6.28,
         speed: 0.5 + rng() * 0.9,
         radiusX: 2 + rng() * 4,
         radiusZ: 2 + rng() * 4,
-        color: rng() < 0.5 ? 0xffd166 : rng() < 0.5 ? 0xff8ad1 : 0x9be0ff,
       })
     }
   }
 
-  update(dt, time, windStrength = 1) {
+  update(dt, time, windStrength = 1, focus = null, nightFactor = 0) {
     this.wind.uTime.value = time
-    this.wind.uWind.value = clamp(windStrength, 0, 2.2)
+    const w = clamp(windStrength, 0, 2.2)
+    this.wind.uWind.value = w
+    if (this.ambientParticles && this.ambientData) {
+      if (focus) this.ambientParticles.position.set(focus.x, focus.y - 2, focus.z)
+      const th = this.track.def.theme
+      const arr = this.ambientParticles.geometry.attributes.position.array
+      for (let i = 0; i < this.ambientData.length; i++) {
+        const d = this.ambientData[i]
+        if (th === 'alpine') {
+          d.y -= (2.2 + d.speed) * dt
+          d.x += (Math.sin(time * 0.9 + d.phase) * 0.9 + w * 1.6) * dt
+          if (d.y < -2) d.y = 22
+        } else if (th === 'volcano') {
+          d.y += (2.4 + d.speed * 1.4) * dt
+          d.x += Math.sin(time * 1.1 + d.phase) * 1.1 * dt
+          if (d.y > 24) d.y = -1
+        } else if (th === 'desert') {
+          d.x += (3.5 + w * 3.8) * dt
+          d.y += Math.sin(time * 1.2 + d.phase) * 0.3 * dt
+          if (d.x > 45) d.x = -45
+        } else {
+          d.x += Math.sin(time * 0.6 + d.phase) * 0.8 * dt
+          d.y += Math.cos(time * 0.8 + d.phase) * 0.45 * dt
+        }
+        if (d.x > 45) d.x = -45
+        if (d.x < -45) d.x = 45
+        arr[i * 3] = d.x
+        arr[i * 3 + 1] = d.y
+        arr[i * 3 + 2] = d.z
+      }
+      this.ambientParticles.geometry.attributes.position.needsUpdate = true
+      if (th === 'jungle') {
+        this.ambientMat.opacity = clamp(0.24 + nightFactor * 0.68, 0.2, 0.92)
+      } else {
+        this.ambientMat.opacity = this.ambientBaseOpacity
+      }
+    }
     for (const b of this.birds) {
       const a = time * b.speed + b.phase
       const x = b.center.x + Math.cos(a) * b.radius
