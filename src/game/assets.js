@@ -9,8 +9,8 @@ import { DRACOLoader } from 'three/examples/jsm/loaders/DRACOLoader.js'
  * never as a background, so the stylised skies stay in control.
  */
 export const ENV_MAPS = {
-  day: '/env/clear_1k.hdr',
-  sunset: '/env/sunset_1k.hdr',
+  day: './env/clear_1k.hdr',
+  sunset: './env/sunset_1k.hdr',
 }
 
 import { createAsyncCache } from './loader.js'
@@ -20,7 +20,7 @@ const carAsyncCache = createAsyncCache(null)
 const pbrCache = new Map()
 const gltfLoader = new GLTFLoader()
 const dracoLoader = new DRACOLoader()
-dracoLoader.setDecoderPath('/draco/')
+dracoLoader.setDecoderPath('./draco/')
 gltfLoader.setDRACOLoader(dracoLoader)
 const texLoader = new THREE.TextureLoader()
 
@@ -28,13 +28,13 @@ const texLoader = new THREE.TextureLoader()
  * CC0 photoscanned PBR texture sets downloaded from Poly Haven (1K JPG).
  */
 export const PBR_SETS = {
-  asphalt: '/textures/pbr/asphalt',
-  beach: '/textures/pbr/beach',
-  desert: '/textures/pbr/desert',
-  jungle: '/textures/pbr/jungle',
-  alpine: '/textures/pbr/alpine',
-  rock: '/textures/pbr/rock',
-  bark: '/textures/pbr/bark',
+  asphalt: './textures/pbr/asphalt',
+  beach: './textures/pbr/beach',
+  desert: './textures/pbr/desert',
+  jungle: './textures/pbr/jungle',
+  alpine: './textures/pbr/alpine',
+  rock: './textures/pbr/rock',
+  bark: './textures/pbr/bark',
 }
 
 function loadTex(url, srgb = false) {

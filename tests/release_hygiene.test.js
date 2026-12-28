@@ -12,8 +12,8 @@ describe('brand safety & release hygiene', () => {
       expect(FORBIDDEN_MARQUES.test(b.name)).toBe(false)
       expect(FORBIDDEN_MARQUES.test(b.tagline)).toBe(false)
       expect(FORBIDDEN_MARQUES.test(b.desc)).toBe(false)
-      expect(b.model).toMatch(/^\/models\/cars\/.+\.glb$/)
-      expect(b.thumb).toMatch(/^\/models\/cars\/.+\.png$/)
+      expect(b.model).toMatch(/^\.\/models\/cars\/.+\.glb$/)
+      expect(b.thumb).toMatch(/^\.\/models\/cars\/.+\.png$/)
     }
   })
 

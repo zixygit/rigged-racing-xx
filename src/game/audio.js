@@ -9,12 +9,12 @@ import { createDrivetrainState, stepDrivetrain } from './drivetrain.js'
  * - Injectable loader for headless tests
  */
 const ENGINE_LOOP_URLS = [
-  '/audio/engine/loop_0.wav',
-  '/audio/engine/loop_1_0.wav',
-  '/audio/engine/loop_2_0.wav',
-  '/audio/engine/loop_3_0.wav',
-  '/audio/engine/loop_4_0.wav',
-  '/audio/engine/loop_5_0.wav',
+  './audio/engine/loop_0.wav',
+  './audio/engine/loop_1_0.wav',
+  './audio/engine/loop_2_0.wav',
+  './audio/engine/loop_3_0.wav',
+  './audio/engine/loop_4_0.wav',
+  './audio/engine/loop_5_0.wav',
 ]
 
 export class AudioEngine {
